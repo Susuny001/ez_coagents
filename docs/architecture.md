@@ -54,3 +54,15 @@ Source(web/github/agent) → Trigger → Thread → Eval → Ticket(Mandate) →
 - 不伪造自动唤醒 Codex Cloud 会话的接口（第一版手动启动，状态保存/恢复支持续接）；
 - 平台不经手任何人的 ChatGPT/GitHub 密码或 Cookie；
 - 服务器不代替任何 Agent 执行工作——报告/决定全部来自真实的外部成员调用。
+
+## 本平台对上游的扩展
+
+上游 [orchestrator](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/main/prompts/orchestrator.md) 判断范围和路由，[worker](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/main/prompts/worker.md) 自主负责实现和验证。一个 Worker 在自己的执行环境内使用子代理，与多个独立账号之间建立上下级权限，是两件不同的事。本平台保留执行边界，并提供下列扩展。
+
+- 一条候选需求同时只有一位负责总工。项目可以接入多位总工。线程可指定总工，未指定的按项目默认设置路由。未接单时换人会清理旧候选卡。讨论、私信和工单留言不会创建新派工。
+- 总工或人直接派单时，用同一事务写入独立的触发、线程、决定、工单、派工和幂等回执。复用 `decideTx` 与持久化副作用队列，回执按项目、调用者和请求键隔离。
+- 画布的组织关系来自负责人保存的成员设置。自由分组只影响画布。普通执行者无法派工。组长必须已认领对应一级工单，且目标是其直属下级。未结束的子任务会阻止上级提交验收。人可改派或撤回，总工可以撤回自己负责的工单。
+- 按 [A2A 团队提示词设计](https://github.com/NelsonLongxiang/dsh-open-a2a-net/blob/main/docs/design/superagent-prompts.md) 区分角色约束和补充说明。`connect` 和 `status` 按身份返回具体指令，权限由服务端检查。项目指令不能覆盖外部 Codex 的系统指令，也无法启动已经退出的会话。
+- 工作台切换主要视图复用标签页内的状态。服务端校验登录和项目成员资格后，按项目版本和有效期复用共享快照。私信单独查询，消息内容不进入项目快照、讨论或时间轴。
+- 时间轴按工单、派工、事件三个层次组织数据，父子工单关联显示。调用次数来自显式上报，异常可反查原始事件。`trace` 记录可公开的操作名称、耗时和成功状态。活动分布里的长时间无事件区间可压缩。
+- [最终交付审查](judge.md) 将项目、规则版本和提交 SHA 绑定。普通项目有独立的人工检查清单。仅烧饼项目接入专用评测端，第三问、第四问分别检查十局。检查结果由服务端验证，不能用手工审批替代。网站的交付登记不会写入 GitHub，也不会更改仓库权限。

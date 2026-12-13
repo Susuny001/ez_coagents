@@ -573,3 +573,236 @@ h3 + .inline {
     display: none;
   }
 }
+
+#unread,
+[data-contact]:not(:empty) {
+  margin-left: auto;
+  padding: 1px 7px;
+  font-size: 12px;
+  border-radius: 10px;
+  color: white;
+  background: #db425c;
+}
+.meter {
+  display: flex;
+  gap: 9px;
+  align-items: center;
+  flex-wrap: wrap;
+  color: #505e82;
+  font-size: 12px;
+  margin: 8px 0;
+}
+progress {
+  width: 90px;
+  height: 7px;
+  accent-color: #514ce8;
+}
+.kanban {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 12px;
+  align-items: start;
+}
+.kanban > section {
+  background: #ecf0f8;
+  padding: 10px;
+  border-radius: 14px;
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.kanban .thread,
+.workcard {
+  background: white;
+  display: grid;
+  gap: 9px;
+  justify-items: start;
+  padding: 14px;
+  border-radius: 11px;
+  color: var(--ink);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.kanban .thread summary {
+  padding: 0;
+  flex-direction: column;
+  align-items: start;
+}
+.kanban .thread .summary b,
+.workcard small {
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.workcard:hover {
+  border-color: var(--blue);
+}
+.mail {
+  display: grid;
+  grid-template-columns: 240px minmax(0, 1fr);
+  gap: 18px;
+  align-items: start;
+}
+.contacts {
+  padding: 10px;
+  display: grid;
+  gap: 5px;
+}
+.contact,
+.node {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px;
+  border-radius: 11px;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.contact small,
+.node small {
+  display: block;
+}
+.contact.chosen,
+.contact:hover {
+  background: #f0efff;
+  color: var(--blue);
+}
+.bubble-list {
+  min-height: 65px;
+  max-height: 38vh;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 15px;
+  padding: 15px 0;
+}
+.mail .bubble-list {
+  height: 43vh;
+  max-height: 50vh;
+}
+.bubble {
+  max-width: 85%;
+  align-self: flex-start;
+}
+.bubble.mine {
+  align-self: flex-end;
+  text-align: right;
+}
+.bubble > div {
+  padding: 11px 14px;
+  background: #eff1f8;
+  border-radius: 4px 14px 14px 14px;
+  text-align: left;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin-top: 5px;
+}
+.mine > div {
+  color: white;
+  background: #5649df;
+  border-radius: 14px 4px 14px 14px;
+}
+.bubble button {
+  min-height: 22px;
+  font-size: 12px;
+  padding: 2px;
+}
+.bubble blockquote {
+  border-left: 2px solid currentColor;
+  font-size: 12px;
+  padding-left: 10px;
+  margin: 4px 0 8px;
+  opacity: 0.85;
+}
+#compose textarea {
+  margin-bottom: 10px;
+}
+.custom {
+  border-top: 1px solid var(--border);
+  padding: 13px 0;
+  margin-top: 10px;
+}
+.custom summary {
+  cursor: pointer;
+}
+.custom button,
+#rules button,
+#submitJob button,
+#enableJudge button {
+  margin: 13px 0;
+}
+.trees,
+.rounds {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));
+  gap: 16px;
+  margin-top: 16px;
+}
+.rounds {
+  grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+}
+.rounds > div {
+  padding: 12px;
+  border-radius: 12px;
+}
+.node {
+  background: #f5f6fc;
+  margin-bottom: 9px;
+}
+.twigs {
+  margin-left: 16px;
+  border-left: 2px solid #c7c4ff;
+  padding-left: 12px;
+}
+.judgeCheck {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+.judgeCheck input {
+  width: auto;
+  height: auto;
+}
+#issue {
+  overflow: auto;
+  max-height: 80vh;
+}
+#board {
+  margin-top: 20px;
+}
+@media (max-width: 1250px) {
+  .kanban {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+@media (max-width: 740px) {
+  .mail,
+  .kanban {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .contacts {
+    display: flex;
+    overflow: auto;
+  }
+  .contact {
+    flex: none;
+  }
+  .bubble-list {
+    max-height: 42vh;
+  }
+  .mail .bubble-list {
+    height: 30vh;
+  }
+  .mail > section {
+    padding: 15px;
+  }
+  .person .more {
+    font-size: 12px;
+  }
+  .kanban > section {
+    padding: 13px;
+  }
+}

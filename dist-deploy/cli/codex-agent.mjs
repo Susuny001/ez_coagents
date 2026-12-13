@@ -9,17 +9,20 @@
  *   node codex-agent.mjs <命令> [参数]
  *
  * 命令：
+ *   trace 工单ID tool|llm --ms 实际毫秒数 [--failed] -- 可公开摘要
+ *   ticket-create --member 名 --title 标题 --scope 范围 --request-id 键 [--parent 工单ID] [--judge]
+ *   dm 名字 -- 正文    reply 消息ID -- 正文     messages [名字]     comment 工单ID -- 正文
+ *   watch [--wait 秒]   recall 工单ID -- 原因   review 完整SHA [工单ID]   results [审查ID]   deliver 审查ID
  *   status                                    身份/项目/纪律概览
  *   inbox [--wait 秒]                         收件箱（派工卡/输入/候选卡/通告）
  *   inbox-read <id...>                        仅标记指定的消息已读
  *   ack <assignmentId>                        认领派工（开始执行）
  *   read <ticketId> [inputId...]              标记输入已读
  *   ticket <ticketId>                         工单详情
- *   report <ticketId> <progress|waiting|ready|blocked|failed|dropped> -- <summary> [--question "问题"]
+ *   report <ticketId> <progress|waiting|ready|blocked|failed|dropped> [--progress 0-100] -- <summary> [--question "问题"]
  *   message -- <文本> [--thread <线程key>]     参与讨论（A2A）
- *   decide <triggerId...> --kind <accept|stop|ignore|unavailable> [--member 名] [--title 题] [--scope 范围] [--reason 理由]
+ *   decide <triggerId...> --kind <accept|stop|ignore|unavailable> [--member 名] [--title 题] [--scope 范围] [--reason 理由] [--judge]
  *   handback <ticketId> <triggerId> -- <理由>
- *   transfer <ticketId> <成员名>
  *   bind-thread <ticketId> <线程key> [--own]    绑定线程（如自己开的 PR）
  *   heartbeat <started|ended|alive>
  *   state save -- <备注/状态>   state load
@@ -27,7 +30,7 @@
  */
 import { spawn } from 'node:child_process'
 import { setTimeout as delay } from 'node:timers/promises'
-const VERSION = '1.1.0'
+const VERSION = '2.0.0'
 
 function env(name, fallback) {
   const v = process.env[name]
@@ -132,12 +135,25 @@ async function main() {
       text = true
       continue
     }
-    if (arg === '--own') {
+    if (arg === '--own' || arg === '--judge' || arg === '--failed') {
       options.set(arg, true)
       continue
     }
     if (
-      ['--kind', '--member', '--title', '--scope', '--reason', '--question', '--thread', '--wait'].includes(arg)
+      [
+        '--ms',
+        '--request-id',
+        '--progress',
+        '--parent',
+        '--kind',
+        '--member',
+        '--title',
+        '--scope',
+        '--reason',
+        '--question',
+        '--thread',
+        '--wait',
+      ].includes(arg)
     ) {
       if (arg === '--wait' && rest[i + 1] == null) options.set(arg, '20')
       else if (rest[i + 1] == null || rest[i + 1].startsWith('--')) throw new Error(`${arg} 缺少值`)
@@ -146,21 +162,88 @@ async function main() {
     else (text ? words : positional).push(arg)
   }
   switch (cmd) {
-    case 'connect': {
-      const overview = (await api('/agent/overview')).json
-      const state = (await api('/agent/state')).json.state
-      const inbox = (await api('/agent/inbox')).json.messages
-      await api('/agent/heartbeat', { session: 'started' })
-      out({ ...overview, state, inbox })
+    case '--help':
+    case 'help':
+    case '-h':
+    case undefined:
+      console.log(`codex-agent v${VERSION} · 所有命令前加 node /tmp/codex-agent.mjs
+连接   connect | status | watch [--wait 120] | inbox | inbox-read 通知ID
+派新单 ticket-create --member 执行者 --title 标题 --scope 范围 --request-id 唯一键 [--parent 工单ID] [--judge]
+接需求 decide 触发ID --kind accept --member 执行者 --title 标题 --scope 范围 [--judge]
+撤回   recall 工单ID -- 理由
+认领   ack 派工ID | ticket 工单ID
+汇报   report 工单ID progress --progress 42 -- 描述  （也可用 blocked、waiting、ready、failed、dropped）
+时间轴 trace 工单ID tool|llm --ms 实测毫秒 [--failed] -- 公开摘要
+私信   dm 名字 -- 正文 | messages [名字] | reply 消息ID -- 正文
+工单   comment 工单ID -- 正文 | comments 工单ID
+审查   review 完整提交SHA [工单ID] | results [审查ID] | deliver 审查ID
+其他   message | bind-thread | read | handback | state | heartbeat | exit，完整参数见文件头`)
+      break
+    case 'trace':
+      out(
+        (
+          await api('/agent/trace', {
+            ticketId: positional[0],
+            type: positional[1],
+            durationMs: Number(opt('--ms')),
+            failed: has('--failed'),
+            summary: freeText(),
+          })
+        ).json,
+      )
+      break
+    case 'ticket-create': {
+      for (const field of ['--title', '--member', '--scope', '--request-id'])
+        if (!opt(field)) throw new Error('缺少 ' + field)
+      out(
+        (
+          await api('/agent/ticket-create', {
+            title: opt('--title'),
+            member: opt('--member'),
+            scope: opt('--scope'),
+            requestId: opt('--request-id'),
+            parentId: opt('--parent'),
+            judge: has('--judge'),
+          })
+        ).json,
+      )
       break
     }
-    case 'status':
-    case 'overview':
-      out((await api('/agent/overview')).json)
+    case 'recall':
+      out((await api('/agent/recall', { ticketId: positional[0], reason: freeText() })).json)
       break
+    case 'review':
+      out((await api('/agent/judge', { revision: positional[0], ticketId: positional[1] })).json)
+      break
+    case 'deliver':
+      out((await api('/agent/deliver', { id: positional[0] })).json)
+      break
+    case 'judge':
+      out((await api('/agent/judge', { ticketId: positional[0], revision: positional[1] })).json)
+      break
+    case 'results':
+      out((await api('/agent/judge' + (positional[0] ? '?id=' + encodeURIComponent(positional[0]) : ''))).json)
+      break
+    case 'messages':
+      out(
+        (await api('/agent/messages' + (positional[0] ? '?peer=' + encodeURIComponent(positional[0]) : ''))).json,
+      )
+      break
+    case 'comments':
+      out((await api('/agent/messages?ticket=' + encodeURIComponent(positional[0]))).json)
+      break
+    case 'dm':
+    case 'reply':
+    case 'comment': {
+      const field = { dm: 'to', reply: 'replyTo', comment: 'ticketId' }[cmd]
+      if (!positional[0] || !freeText()) throw new Error('请指定接收人或编号，并在 -- 后输入正文')
+      out((await api('/agent/messages', { [field]: positional[0], text: freeText() })).json)
+      break
+    }
+    case 'watch':
     case 'loop':
     case 'inbox': {
-      const wait = Number(opt('--wait') ?? 0)
+      const wait = Number(opt('--wait') ?? (cmd === 'watch' ? 120 : 0))
       if (!Number.isFinite(wait) || wait < 0 || wait > 300) throw new Error('等待时间应在 0 到 300 秒之间')
       const deadline = Date.now() + wait * 1000
       while (true) {
@@ -173,6 +256,18 @@ async function main() {
       }
       break
     }
+    case 'connect': {
+      const overview = (await api('/agent/overview')).json
+      const state = (await api('/agent/state')).json.state
+      const inbox = (await api('/agent/inbox')).json.messages
+      await api('/agent/heartbeat', { session: 'started' })
+      out({ ...overview, state, inbox })
+      break
+    }
+    case 'status':
+    case 'overview':
+      out((await api('/agent/overview')).json)
+      break
     case 'inbox-read': {
       const ids = positional.map(Number)
       if (!ids.length || !ids.every((n) => Number.isSafeInteger(n) && n > 0)) throw new Error('请指定消息数字 ID')
@@ -199,6 +294,7 @@ async function main() {
         ticketId: positional[0],
         state: positional[1],
         summary: freeText(),
+        progress: has('--progress') ? Number(opt('--progress')) : undefined,
         question: opt('--question'),
       })
       out(r.json)
@@ -212,6 +308,7 @@ async function main() {
     case 'decide': {
       const r = await api('/agent/decide', {
         triggerIds: positional,
+        judge: has('--judge'),
         kind: opt('--kind') ?? 'accept',
         member: opt('--member'),
         title: opt('--title'),
@@ -230,11 +327,8 @@ async function main() {
       out(r.json)
       break
     }
-    case 'transfer': {
-      const r = await api('/agent/transfer', { ticketId: positional[0], to: positional[1] })
-      out(r.json)
-      break
-    }
+    case 'transfer':
+      throw new Error('执行者不能自行改派，请联系总工。组长可用 ticket-create --parent 拆分。')
     case 'bind-thread': {
       const r = await api('/agent/bind-thread', {
         ticketId: positional[0],
@@ -269,7 +363,7 @@ async function main() {
     }
     default: {
       console.error(
-        `codex-agent CLI v${VERSION}\n用法见文件头注释。命令：connect|status|inbox|inbox-read|ack|read|ticket|report|message|decide|handback|transfer|bind-thread|heartbeat|state|exit`,
+        `codex-agent CLI v${VERSION}\n用法见文件头注释。命令：help|connect|status|trace|ticket-create --member 名 --title 标题 --scope 范围 --request-id 键 [--parent 工单ID] [--judge]|recall|dm|reply|messages|comment|comments|review|deliver|judge|results|watch|inbox|inbox-read|ack|read|ticket|report|message|decide|handback|bind-thread|heartbeat|state|exit`,
       )
       process.exit(64)
     }

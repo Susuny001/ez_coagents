@@ -85,9 +85,16 @@ export class Effects {
         return true
       case 'relay':
       case 'notice': {
+        let target=p.router
+        if (p.evalId) {
+          const active = (await tx.query("SELECT meta->>'router' AS router FROM threads WHERE project_id=$1 AND key=$2 AND state->'evaluating'->>'id'=$3 FOR UPDATE", [pid,p.thread,p.evalId])).rows[0]
+          if (!active) return true
+          target=active.router
+        }
         const router = (await tx.query(`SELECT a.id FROM agents a JOIN projects p ON p.id=a.project_id
           WHERE a.project_id=$1 AND a.role='router' AND a.status='active'
-          ORDER BY (a.name = p.settings->>'router') DESC NULLS LAST, a.created_at LIMIT 1`, [pid])).rows[0]
+          AND ($2::text IS NULL OR a.name=$2)
+          ORDER BY (a.name = p.settings->>'router') DESC NULLS LAST, a.created_at LIMIT 1`, [pid,target??null])).rows[0]
         if (!router) {
           // Keep durable notices, without blocking other projects behind an absent router.
           if (p.evalId) return true
@@ -95,8 +102,6 @@ export class Effects {
           return false
         }
         if (p.evalId) {
-          const active = await tx.query("SELECT 1 FROM threads WHERE project_id=$1 AND key=$2 AND state->'evaluating'->>'id'=$3 FOR UPDATE", [pid,p.thread,p.evalId])
-          if (!active.rowCount) return true
           const triggers = (await tx.query(`SELECT id,actor_id AS actor,source,text,at FROM triggers
             WHERE project_id=$1 AND id=ANY($2) ORDER BY at,id`, [pid,p.triggerIds])).rows
           await send(String(router.id), 'candidate', {...p, triggers})

@@ -228,3 +228,52 @@ CREATE TABLE IF NOT EXISTS kv (
   value jsonb NOT NULL,
   PRIMARY KEY (project_id, key)
 );
+
+-- Per-member instructions, routing hierarchy and idempotent command receipts.
+ALTER TABLE agents ADD COLUMN IF NOT EXISTS profile jsonb NOT NULL DEFAULT '{}';
+CREATE TABLE IF NOT EXISTS dispatch_receipts (
+  project_id uuid REFERENCES projects(id) ON DELETE CASCADE,
+  actor text NOT NULL, request_id text NOT NULL, fingerprint text NOT NULL, result jsonb NOT NULL,
+  PRIMARY KEY(project_id,actor,request_id)
+);
+CREATE INDEX IF NOT EXISTS ticket_children ON tickets(project_id,(mandate->>'parentId'));
+-- Member IDs are used, not mutable names. DMs never enter shared triggers or events.
+CREATE TABLE IF NOT EXISTS conversations (
+  id bigserial PRIMARY KEY, project_id uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  sender uuid NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+  recipient uuid REFERENCES members(id) ON DELETE CASCADE, ticket_id text REFERENCES tickets(id) ON DELETE CASCADE,
+  body text NOT NULL, reply_to bigint REFERENCES conversations(id) ON DELETE SET NULL,
+  sent_at timestamptz NOT NULL DEFAULT now(), read_at timestamptz,
+  CHECK ((recipient IS NULL) <> (ticket_id IS NULL))
+);
+CREATE INDEX IF NOT EXISTS conversations_recent ON conversations(project_id,id DESC);
+CREATE INDEX IF NOT EXISTS conversations_unread ON conversations(recipient,id) WHERE read_at IS NULL;
+
+
+-- Per-project delivery policy and immutable, revision-specific check runs.
+CREATE TABLE IF NOT EXISTS review_profiles (
+  project_id uuid PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+  mode text NOT NULL CHECK(mode IN ('manual','flatbread')),
+  checks jsonb NOT NULL, generation integer NOT NULL DEFAULT 1,
+  seeds jsonb, token_hash text UNIQUE, last_seen timestamptz, auto_push boolean NOT NULL DEFAULT false
+);
+CREATE TABLE IF NOT EXISTS review_runs (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  project_id uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  generation integer NOT NULL, revision text NOT NULL, author text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(), delivered_at timestamptz, delivered_by text,
+  UNIQUE(project_id,generation,revision)
+);
+CREATE TABLE IF NOT EXISTS review_checks (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), run_id uuid NOT NULL REFERENCES review_runs(id) ON DELETE CASCADE,
+  position integer NOT NULL, title text NOT NULL, question integer, threshold numeric,
+  status text NOT NULL DEFAULT 'queued', results jsonb, claim uuid, claimed_at timestamptz,
+  finished_at timestamptz, UNIQUE(run_id,position)
+);
+CREATE TABLE IF NOT EXISTS review_links (
+  ticket_id text PRIMARY KEY REFERENCES tickets(id) ON DELETE CASCADE,
+  run_id uuid NOT NULL REFERENCES review_runs(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS review_recent ON review_runs(project_id,created_at DESC);
+CREATE INDEX IF NOT EXISTS review_link_run ON review_links(run_id);
+CREATE UNIQUE INDEX IF NOT EXISTS one_algorithm_adapter ON review_profiles(mode) WHERE mode='flatbread';

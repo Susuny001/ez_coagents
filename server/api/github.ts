@@ -1,3 +1,4 @@
+import {algorithmRepo,submitReview} from '../engine/review.js'
 /**
  * GitHub Webhook：/hooks/github/:projectId，HMAC-SHA256 验签，X-GitHub-Delivery 去重。
  * 事件 → 领域 Trigger：issue/PR/评论/push/CI；PR 关闭/合并 → threadClosed → 工单收尾。
@@ -56,6 +57,7 @@ export function registerGithubRoutes(app: App, deps: GithubDeps): void {
       repository?: { full_name: string }
       commits?: Array<{ message: string }>
       ref?: string
+      after?: string
     }
     const actor = p.sender?.login ?? 'github'
     const isBot = (p.sender?.type ?? 'User') === 'Bot'
@@ -104,6 +106,9 @@ export function registerGithubRoutes(app: App, deps: GithubDeps): void {
         })
         if (r === 'stored') created++
       } else if (event === 'push') {
+        if(repo.toLowerCase()===algorithmRepo && p.ref?.startsWith('refs/heads/') && p.after){
+          await submitReview(db,projectId,'GitHub · '+actor,p.after,undefined,'webhook')
+        }
         const count = p.commits?.length ?? 0
         const r = await engine.receive(projectId, {
           ...base, ext: `push:${p.ref ?? ''}:${delivery}`, text: `push 到 ${p.ref ?? '?'}：${count} 个提交`,

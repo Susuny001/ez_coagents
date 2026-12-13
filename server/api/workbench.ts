@@ -1,3 +1,4 @@
+import {registerCollab} from './collab.js'
 /** /__dsh_a2a/* 工作台控制面（nexus-stage 前端契约的兼容实现）。 */
 import type { Db } from '../db.js'
 import type { App, Ctx } from './http.js'
@@ -23,20 +24,16 @@ async function sessionToken(ctx: Ctx): Promise<string | null> {
   return c != null && c.startsWith('web_') ? c : null
 }
 
-async function resolveProject(db: Db, ctx: Ctx): Promise<{ projectId: string; userId: string; name: string } | null> {
+async function resolveProject(db: Db, ctx: Ctx): Promise<{ projectId: string; userId: string; name: string; owner:boolean; version:number } | null> {
   const token = await sessionToken(ctx)
   if (token == null) return null
-  const rows = await db.query(
-    `SELECT s.user_id, s.active_project, u.name FROM login_sessions s JOIN users u ON u.id = s.user_id
-     WHERE s.id = $1 AND s.expires_at > now()`, [token])
-  if (rows.length === 0) return null
-  const r = rows[0] as Record<string, unknown>
-  // Each browser tab sends its project. Legacy API clients still use the session default.
-  const project = ctx.req.headers['x-project-id'] ?? r.active_project
-  if (typeof project !== 'string' || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(project)) return null
-  const member = await db.query(`SELECT 1 FROM members WHERE project_id = $1 AND user_id = $2 AND NOT suspended`, [project, String(r.user_id)])
-  if (member.length === 0) return null
-  return { projectId: project, userId: String(r.user_id), name: String(r.name) }
+  const pid=ctx.req.headers['x-project-id']
+  if(pid!=null&&(typeof pid!=='string'||!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(pid)))return null
+  const [r]=await db.query(`SELECT u.id,u.name,p.id AS pid,p.version,p.owner_id=u.id AS owner FROM login_sessions s
+    JOIN users u ON u.id=s.user_id JOIN projects p ON p.id=COALESCE($2::uuid,s.active_project)
+    JOIN members m ON m.user_id=s.user_id AND m.project_id=p.id AND NOT m.suspended
+    WHERE s.id=$1 AND s.expires_at>now()`,[token,pid??null])
+  return r?{projectId:String(r.pid),userId:String(r.id),name:String(r.name),owner:r.owner===true,version:Number(r.version)}:null
 }
 
 function unauthorized(ctx: Ctx): void {
@@ -46,14 +43,18 @@ function unauthorized(ctx: Ctx): void {
 export function registerWorkbenchRoutes(app: App, deps: WorkbenchDeps): void {
   const { db, engine, stateView } = deps
 
+  registerCollab(app,db,engine,async ctx=>{
+    const p=await resolveProject(db,ctx)
+    if(!p){unauthorized(ctx);return null}
+    return {id:p.userId,name:p.name,role:'human',owner:p.owner,projectId:p.projectId}
+  },'/__dsh_a2a')
   const etagFor = (ctx: Ctx): string | null => {
     const inm = ctx.req.headers['if-none-match']
     return inm == null ? null : String(inm)
   }
 
-  const withEtag = async (ctx: Ctx, projectId: string, build: () => Promise<unknown>): Promise<void> => {
+  const withEtag = async (ctx: Ctx, projectId: string, version:number, build: () => Promise<unknown>): Promise<void> => {
     // Tag the version *before* reading, so a concurrent write is never hidden behind a 304.
-    const version = await stateView.dbVersion(projectId)
     const etag = `"${projectId}:${version}"`
     ctx.header('ETag', etag)
     if (etagFor(ctx) === etag) {
@@ -64,6 +65,17 @@ export function registerWorkbenchRoutes(app: App, deps: WorkbenchDeps): void {
     const body = await build()
     ctx.json(body)
   }
+
+  // Only project events belong on the shared timeline. Private conversations stay out.
+  app.get('/__dsh_a2a/timeline', async ctx=>{
+    const p=await resolveProject(db,ctx)
+    if(!p)return unauthorized(ctx)
+    await withEtag(ctx,p.projectId,p.version,async()=>{
+      const events=await db.query(`SELECT id,kind,payload,at FROM events WHERE project_id=$1
+        AND (payload ? 'ticketId' OR payload ? 'assignmentId') ORDER BY id DESC LIMIT 3001`,[p.projectId])
+      return {events:events.slice(0,3000).reverse(),truncated:events.length>3000}
+    })
+  })
 
   app.get('/__dsh_a2a/monitor', async ctx => {
     const p = await resolveProject(db, ctx)
@@ -77,16 +89,24 @@ export function registerWorkbenchRoutes(app: App, deps: WorkbenchDeps): void {
   app.get('/__dsh_a2a/state', async ctx => {
     const p = await resolveProject(db, ctx)
     if (p == null) return unauthorized(ctx)
-    await withEtag(ctx, p.projectId, async () => {
+    await withEtag(ctx, p.projectId,p.version, async () => {
       return stateView.stateBody(p.projectId, p.userId)
     })
   })
 
+  // Coalesce reads across concurrent members after the membership/version check above.
+  // This snapshot contains shared state only. Presence expiry is computed in the browser.
+  const shared=new Map<string,{version:number;expires:number;value:Promise<unknown>}>()
   app.get('/__dsh_a2a/superagent', async ctx => {
     const p = await resolveProject(db, ctx)
     if (p == null) return unauthorized(ctx)
-    await withEtag(ctx, p.projectId, async () => {
-      return stateView.saState(p.projectId)
+    await withEtag(ctx, p.projectId,p.version, async () => {
+      const cached=shared.get(p.projectId)
+      if(cached?.version===p.version && cached.expires>Date.now())return cached.value
+      if(shared.size>=32)shared.delete(shared.keys().next().value!)
+      const value=stateView.saState(p.projectId)
+      shared.set(p.projectId,{version:p.version,expires:Date.now()+15_000,value})
+      try{return await value} catch(err){shared.delete(p.projectId);throw err}
     })
   })
 
@@ -96,6 +116,8 @@ export function registerWorkbenchRoutes(app: App, deps: WorkbenchDeps): void {
     if (p == null) return unauthorized(ctx)
     const b = readBody<{
       action?: string
+      router?:string
+      member?:string
       text?: string
       thread?: string
       ticket_id?: string
@@ -106,14 +128,19 @@ export function registerWorkbenchRoutes(app: App, deps: WorkbenchDeps): void {
     }>(ctx)
     const action = String(b.action ?? '')
     switch (action) {
+      case 'reroute':
+      case 'withdraw':
+        return ctx.json(await engine.routeRequest(p.projectId,String(b.thread??''),String(b.router??''),action==='withdraw'))
       case 'message':
       case 'request': {
         const text = String(b.text ?? '').trim()
         if (text.length === 0) return ctx.json({ ok: false, error: '请填写内容' })
         // 新请求 = 新线程；thread 给定时为追加/回复
         const thread = action === 'message' ? 'web:general' : typeof b.thread === 'string' && b.thread.length > 0 ? b.thread : `web:req:${shortId('th')}`
+        if(b.router && !(await db.query("SELECT 1 FROM agents WHERE project_id=$1 AND status='active' AND role='router' AND name=$2",[p.projectId,b.router])).length)
+          return ctx.json({error:'请选择有效总工'},400)
         const r = await engine.receive(p.projectId, {
-          source: 'web', ext: shortId('w') + ':' + p.userId.slice(0, 8),
+          router:action==='request'?b.router:undefined,source: 'web', ext: shortId('w') + ':' + p.userId.slice(0, 8),
           actorId: p.name, actorKind: 'human', person: true, text, thread,
           threadLabel: action === 'message' ? '项目讨论' : '需求', meta: { userId: p.userId },
         })
@@ -130,7 +157,7 @@ export function registerWorkbenchRoutes(app: App, deps: WorkbenchDeps): void {
         return ctx.json(r)
       }
       case 'retry': {
-        const r = await engine.personRetry(p.projectId, String(b.ticket_id ?? ''))
+        const r = await engine.personRetry(p.projectId, String(b.ticket_id ?? ''),b.member||undefined)
         return ctx.json(r)
       }
       case 'stop': {
@@ -146,9 +173,14 @@ export function registerWorkbenchRoutes(app: App, deps: WorkbenchDeps): void {
         const owner = await db.query('SELECT 1 FROM projects WHERE id=$1 AND owner_id=$2',[p.projectId,p.userId])
         if (!owner.length) return ctx.json({error:'只有负责人可以设置团队'},403)
         const s = b.settings ?? {}
+        if(Object.keys(s).some(k=>!['router','paused','acceptMode','goal','routerPrompt','workerPrompt','delivery'].includes(k))||
+           Object.entries(s).some(([k,v])=>k==='paused'?typeof v!=='boolean':typeof v!=='string'||v.length>4000))
+           return ctx.json({error:'设置字段无效或内容超过 4000 字'},400)
         if (s.router && !(await db.query("SELECT 1 FROM agents WHERE project_id=$1 AND name=$2 AND role='router' AND status='active'",[p.projectId,s.router])).length)
           return ctx.json({error:'请指定有效的总工'},400)
         await db.tx(async tx => {
+          if (['goal','routerPrompt','workerPrompt','delivery'].some(k=>k in s))await tx.query(`INSERT INTO agent_messages(project_id,agent_id,kind,payload)
+            SELECT project_id,id,'notice',$2 FROM agents WHERE project_id=$1 AND status='active'`,[p.projectId,JSON.stringify({text:'团队目标或指令已更新，请用 status 读取。'})])
           const cur = await tx.query(`SELECT settings FROM projects WHERE id = $1 FOR UPDATE`, [p.projectId])
           const merged = { ...(((cur.rows[0] as Record<string, unknown>).settings ?? {}) as Record<string, unknown>), ...s }
           if (s.paused != null) merged.paused = s.paused
@@ -157,7 +189,7 @@ export function registerWorkbenchRoutes(app: App, deps: WorkbenchDeps): void {
           await tx.query(`UPDATE projects SET settings = $1 WHERE id = $2`, [JSON.stringify(merged), p.projectId])
           await tx.query(`UPDATE projects SET version = version + 1 WHERE id = $1`, [p.projectId])
         })
-        if (s.router != null || s.paused === true) await engine.resetRouting(p.projectId)
+        if (s.router != null || s.paused === true) await engine.resetRouting(p.projectId,s.paused===true)
         await engine.evaluateDue(p.projectId)
         return ctx.json({ ok: true })
       }

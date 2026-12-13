@@ -1,3 +1,4 @@
+import {provisionReview} from './engine/review.js'
 /**
  * 入口：迁移 → 组装 Engine/Effects/Watchdog/StateView → 路由 → 静态资源 → 监听。
  * 启动时执行 recovery()（重启恢复中断派工）；周期 pass 兼顾 Watchdog 与到期副作用，
@@ -61,7 +62,7 @@ export async function main(): Promise<void> {
     const full = join(root, file)
     if (!existsSync(full)) return ctx.json({ error: 'not found', file }, 404)
     const data = readFileSync(full)
-    ctx.res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'no-store' })
+    ctx.res.writeHead(200, { 'Content-Type': type, 'Cache-Control': file.startsWith('assets/')?'public, max-age=31536000, immutable':'no-cache' })
     ctx.res.end(data)
   }
 
@@ -85,20 +86,18 @@ export async function main(): Promise<void> {
       ctx.res.end()
       return
     }
-    const valid = await db.query(`SELECT user_id FROM login_sessions WHERE id = $1 AND expires_at > now()`, [token])
-    if (valid.length === 0) {
-      ctx.res.writeHead(302, { Location: login })
+    const [valid]=await db.query(`WITH access AS (
+      SELECT s.id,EXISTS(SELECT 1 FROM members m WHERE m.project_id=$1 AND m.user_id=s.user_id AND NOT m.suspended) AS allowed
+      FROM login_sessions s WHERE s.id=$2 AND s.expires_at>now()
+    ), switch AS (
+      UPDATE login_sessions SET active_project=$1 WHERE id IN(SELECT id FROM access WHERE allowed)
+        AND active_project IS DISTINCT FROM $1
+    ) SELECT allowed FROM access`,[ctx.params.projectId,token])
+    if (!valid?.allowed) {
+      ctx.res.writeHead(302, { Location: valid?'/home?missing=1':login })
       ctx.res.end()
       return
     }
-    const member = await db.query(`SELECT 1 FROM members WHERE project_id = $1 AND user_id = $2 AND NOT suspended`,
-      [ctx.params.projectId, String((valid[0] as Record<string, unknown>).user_id)])
-    if (member.length === 0) {
-      ctx.res.writeHead(302, { Location: '/home?missing=1' })
-      ctx.res.end()
-      return
-    }
-    await db.query(`UPDATE login_sessions SET active_project = $1 WHERE id = $2`, [ctx.params.projectId, token])
     // 关键修复：vite base:'./' 产出相对资源路径，在 /app/<uuid> 路径下会解析成
     // /app/assets/…（404）导致整页空白 —— 注入前改写为根绝对路径。
     const shell = readFileSync(join(nexusRoot, 'index.html'), 'utf8')
@@ -130,6 +129,7 @@ export async function main(): Promise<void> {
   console.log(`[boot] HTTP 已监听 ${cfg.port}，开始后台引导（迁移/恢复/巡检）`)
 
   await migrate(db)
+  await provisionReview(db)
 
   // ─── 启动恢复 + 周期巡检 ───
   const projects = await db.query(`SELECT id FROM projects`)

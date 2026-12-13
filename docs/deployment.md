@@ -18,11 +18,16 @@
 - 服务重启后 recovery() 恢复中断派工；Watchdog 周期巡检评估超时/派工卡住/安静工单并给面板健康提示；
 - 工作台使用数据库项目版本号和 `If-None-Match`/304，页面不可见时暂停轮询。`PASS_INTERVAL_MS` 控制巡检频率（默认 60s）。
 
+## 更新已部署站点
+
+从仓库根目录用 TRAE 执行 `sh build.sh`，输出目录为 `dist-deploy`，使用其中的 `sh run.sh` 启动。保留原有数据库配置，启动时会幂等补充成员设置、私信、派单回执和评测表。不要清空数据库。部署完成后让已有成员重新下载 `/cli/codex-agent.mjs`。若要启用算法评测，另按[评测端文档](judge.md)在独立可信机器启动 runner。TRAE 网站无需 Docker 权限或评测端密钥。
+
 ## 环境变量
 
 | 变量 | 必填 | 说明 |
 |---|---|---|
 | `DATABASE_URL` | 是 | Neon 连接串（pooler 端点；`channel_binding` 会被自动剥离） |
+| `FLATBREAD_PROJECT_ID` | 否 | 首次配置时按明确的项目 UUID 限定烧饼审查。省略则按[项目名和负责人或仓库](judge.md)匹配 |
 | `PORT` | 否 | 监听端口，默认 8000 |
 | `BASE_URL` | 建议 | 公网基址（用于生成接入提示词里的 API 地址） |
 | `PASS_INTERVAL_MS` | 否 | Watchdog 巡检间隔，默认 60000 |

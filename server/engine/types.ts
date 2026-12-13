@@ -43,6 +43,11 @@ export interface ThreadRow {
 }
 
 export interface Mandate {
+  router?: string
+  parentId?: string
+  creator?: string
+  progress?: number
+  judge?: boolean
   strength: 'explicit' | 'inferred'
   scope: string
   basis: { via: 'addressed' | 'followup' | 'admission' | 'bot' }
