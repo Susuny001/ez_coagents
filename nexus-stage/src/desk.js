@@ -1,3 +1,4 @@
+import { firstSnapshot } from './ticket-preview.js'
 import { checkCard, checkBadge, requirementsPane, wireRequirements } from './requirements.js'
 import { tree, wireTree, actions, evidence } from './task-tree.js'
 import { reviewPane } from './review.js'
@@ -1228,19 +1229,23 @@ function navigate(url, push) {
   if (!$('history')) refreshMail().catch(() => {})
 }
 async function start() {
-  const [account, initial] = await Promise.all([
-    api('/api/me'),
-    api(endpoint, undefined, {
-      headers: scope,
-      onTag: (v) => {
-        tag = v
-      },
-    }),
-  ])
-  me = account
+  const account = api('/api/me')
+  const initial = api(endpoint, undefined, {
+    headers: scope,
+    onTag: (v) => {
+      tag = v
+    },
+  }).catch(() => null)
+  me = await account
   project = me.projects.find((p) => p.id === id)
   if (!project) return location.replace('/home')
-  data = initial
+  data = await firstSnapshot(initial, {
+    app: $('app'),
+    name: project.name,
+    ticket: tab === 'tickets' ? params.get('ticket') : null,
+    read: (query) => api('/__dsh_a2a/ticket-preview?' + query, undefined, { headers: scope }),
+  })
+  if (!data) return // Read-only mode has no background pollers or write handlers.
   if (tab === 'activity') monitor = await call('monitor')
   frame()
   $('sync').textContent = '已同步'

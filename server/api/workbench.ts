@@ -112,6 +112,33 @@ export function registerWorkbenchRoutes(app: App, deps: WorkbenchDeps): void {
     })
   })
 
+  // A slow cold snapshot must not block read-only access to existing tickets.
+  // Recheck membership on every request, and never fetch report bodies for a list.
+  app.get('/__dsh_a2a/ticket-preview', async ctx => {
+    const p = await resolveProject(db, ctx)
+    if (!p) return unauthorized(ctx)
+    const id = ctx.query.get('ticket')
+    if (id !== null) {
+      if (!id || id.length > 120) return ctx.json({ error: '工单编号无效' }, 400)
+      const [ticket] = await db.query(
+        `SELECT id, title, mandate->>'scope' AS scope, ended->>'outcome' AS outcome,
+                latest_report->>'summary' AS summary, latest_report->>'at' AS "reportAt"
+         FROM tickets WHERE project_id=$1 AND id=$2 AND NOT (mandate ? 'trashed')`,
+        [p.projectId, id],
+      )
+      if (!ticket) return ctx.json({ error: '当前项目中找不到这张工单' }, 404)
+      return ctx.json({ ticket })
+    }
+    const page = ctx.query.get('page') ?? '0'
+    if (!/^\d{1,6}$/.test(page)) return ctx.json({ error: '页码无效' }, 400)
+    const rows = await db.query(
+      `SELECT id, title FROM tickets WHERE project_id=$1 AND NOT (mandate ? 'trashed')
+       ORDER BY created_at DESC, id DESC LIMIT 21 OFFSET $2`,
+      [p.projectId, Number(page) * 20],
+    )
+    ctx.json({ tickets: rows.slice(0, 20), more: rows.length > 20 })
+  })
+
   // Coalesce reads across concurrent members after the membership/version check above.
   // This snapshot contains shared state only. Presence expiry is computed in the browser.
   const shared=new Map<string,{version:number;expires:number;value:Promise<unknown>}>()
