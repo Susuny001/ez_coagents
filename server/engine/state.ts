@@ -8,7 +8,10 @@ import type { Engine } from './engine.js'
 import { hashId, isoOf } from '../util.js'
 
 export class StateView {
-  constructor(private db: Db, private engine: Engine) {}
+  constructor(
+    private db: Db,
+    private engine: Engine,
+  ) {}
 
   async dbVersion(projectId: string): Promise<number> {
     const rows = await this.db.query(`SELECT version FROM projects WHERE id = $1`, [projectId])
@@ -29,7 +32,11 @@ export class StateView {
     const live = (name: string): boolean => {
       const ag = agentRows.find(a => String(a.name) === name)
       if (ag == null) return false
-      if (String(ag.status) !== 'active' || ag.session_ended_at != null) return false
+      if (
+        String(ag.status) !== 'active' ||
+        (ag.session_ended_at != null && (!ag.last_seen_at || isoOf(ag.session_ended_at) >= isoOf(ag.last_seen_at)))
+      )
+        return false
       const seen = ag.last_seen_at == null ? Infinity : Date.now() - new Date(isoOf(ag.last_seen_at)).getTime()
       return seen < 10 * 60_000
     }
@@ -104,24 +111,42 @@ export class StateView {
 
   /** GET /__dsh_a2a/superagent 响应体（SaState）。 */
   async saState(projectId: string): Promise<Record<string, unknown>> {
-    const [projRows, tickets, threads, decisions, triggers, members, agents, hooks] = await Promise.all([
+    const [projRows, tickets, threads, decisions, triggers, members, agents, hooks, profile] = await Promise.all([
       this.db.query(`SELECT settings FROM projects WHERE id = $1`, [projectId]),
       this.engine.listTickets(projectId),
-      this.db.query(`SELECT project_id, key, ref_source, ref_id, label, created_at, last_at, state,meta FROM threads WHERE project_id = $1 AND (
+      this.db.query(
+        `SELECT project_id, key, ref_source, ref_id, label, created_at, last_at, state,meta FROM threads WHERE project_id = $1 AND (
         key='web:general' OR state->'evaluating'->>'id' IS NOT NULL OR jsonb_array_length(state->'queued')>0 OR
         key IN (SELECT key FROM threads WHERE project_id=$1 ORDER BY last_at DESC NULLS LAST LIMIT 60)
-      ) ORDER BY last_at DESC NULLS LAST`, [projectId]),
-      this.db.query(`SELECT id, thread_key, kind, at, trigger_ids, ticket_id, reason, decided_by FROM decisions WHERE project_id = $1 ORDER BY at DESC LIMIT 60`, [projectId]),
-      this.db.query(`SELECT recent.* FROM threads h CROSS JOIN LATERAL (
+      ) ORDER BY last_at DESC NULLS LAST`,
+        [projectId],
+      ),
+      this.db.query(
+        `SELECT id, thread_key, kind, at, trigger_ids, ticket_id, reason, decided_by FROM decisions WHERE project_id = $1 ORDER BY at DESC LIMIT 60`,
+        [projectId],
+      ),
+      this.db.query(
+        `SELECT recent.* FROM threads h CROSS JOIN LATERAL (
         SELECT id, source, actor_id, person, at, thread_key, text FROM triggers
         WHERE project_id=h.project_id AND thread_key=h.key ORDER BY at DESC LIMIT CASE WHEN h.key='web:general' THEN 50 ELSE 12 END
       ) recent WHERE h.project_id=$1 AND (
         h.key='web:general' OR h.state->'evaluating'->>'id' IS NOT NULL OR jsonb_array_length(h.state->'queued')>0 OR
         h.key IN (SELECT key FROM threads WHERE project_id=$1 ORDER BY last_at DESC NULLS LAST LIMIT 60)
-      ) ORDER BY recent.at DESC`, [projectId]),
-      this.db.query(`SELECT id, kind, role, display_name FROM members WHERE project_id = $1 AND suspended = false`, [projectId]),
-      this.db.query(`SELECT a.id, a.name, a.role,a.profile, a.status, a.last_seen_at, a.session_ended_at FROM agents a JOIN members m ON m.agent_id = a.id WHERE m.project_id = $1 AND NOT m.suspended ORDER BY a.created_at`, [projectId]),
-      this.db.query('SELECT repo,events_received,last_event_at FROM github_hooks WHERE project_id=$1',[projectId]),
+      ) ORDER BY recent.at DESC`,
+        [projectId],
+      ),
+      this.db.query(
+        `SELECT id, kind, role, display_name FROM members WHERE project_id = $1 AND suspended = false`,
+        [projectId],
+      ),
+      this.db.query(
+        `SELECT a.id, a.name, a.role,a.profile, a.status, a.last_seen_at, a.session_started_at,a.session_ended_at FROM agents a JOIN members m ON m.agent_id = a.id WHERE m.project_id = $1 AND NOT m.suspended ORDER BY a.created_at`,
+        [projectId],
+      ),
+      this.db.query('SELECT repo,events_received,last_event_at FROM github_hooks WHERE project_id=$1', [
+        projectId,
+      ]),
+      this.db.query('SELECT mode FROM review_profiles WHERE project_id=$1', [projectId]),
     ])
     const settings = ((projRows[0] as Record<string, unknown> | undefined)?.settings ?? {}) as Record<string, unknown>
     const memberRows = members as Array<Record<string, unknown>>
@@ -166,7 +191,7 @@ export class StateView {
       }
     })
 
-    const saTickets = tickets.map(t => {
+    const saTickets = tickets.map((t) => {
       const stage = this.engine.stageOf(t)
       const last = t.assignments.length > 0 ? t.assignments[t.assignments.length - 1] : undefined
       return {
@@ -174,39 +199,71 @@ export class StateView {
         title: t.title,
         createdAt: t.created_at,
         updatedAt: t.updated_at,
-        router:t.mandate.router,parentId:t.mandate.parentId,creator:t.mandate.creator,progress:t.mandate.progress,judge:t.mandate.judge,
+        kind: t.mandate.kind,
+        step: t.mandate.step,
+        target: t.mandate.target,
+        question: t.mandate.question,
+        strict: t.mandate.strict,
+        router: t.mandate.router,
+        parentId: t.mandate.parentId,
+        creator: t.mandate.creator,
+        progress: t.mandate.progress,
+        judge: t.mandate.judge,
         mandate: {
-          strength: t.mandate.strength, scope: t.mandate.scope,
+          strength: t.mandate.strength,
+          scope: t.mandate.scope,
           basis: { via: t.mandate.basis.via },
           actor: t.mandate.actor,
         },
         channels: t.channels,
         latestReport: t.latest_report,
         ended: t.ended ?? undefined,
-        attention: last?.question != null ? { question: last.question } : undefined,
-        follows: t.follows.map(f => ({ thread: f.thread, closed: f.closed })),
+        attention: !t.mandate.kind && last?.question != null ? { question: last.question } : undefined,
+        follows: t.follows.map((f) => ({ thread: f.thread, closed: f.closed })),
         delivery: t.delivery ?? undefined,
-        assignments: t.assignments.map(a => ({
-          id:a.id,startedAt:a.startedAt,endedAt:a.endedAt,state: a.state, member:a.member, interrupted:a.interrupted,
-          report: a.report == null ? undefined : { state: a.report.state, summary: a.report.summary, at: a.report.at },
+        assignments: t.assignments.map((a) => ({
+          id: a.id,
+          startedAt: a.startedAt,
+          endedAt: a.endedAt,
+          state: a.state,
+          member: a.member,
+          interrupted: a.interrupted,
+          report:
+            a.report == null ? undefined : { state: a.report.state, summary: a.report.summary, at: a.report.at },
         })),
-        inputs: t.inputs.map(i => ({ id: i.id, text: i.text, person: i.person, read: i.readAt != null })),
+        inputs: t.inputs.map((i) => ({ id: i.id, text: i.text, person: i.person, read: i.readAt != null })),
         stage,
       }
     })
 
     return {
       github: hooks[0] ?? null,
-      people: memberRows.filter(m => m.kind === 'human').map(m => String(m.display_name)),
-      agents: agentRows.map(a => ({id:a.id,name:a.name,role:a.role,profile:a.profile,status:a.status,lastSeenAt:a.last_seen_at,sessionEndedAt:a.session_ended_at})),
+      reviewMode: profile[0]?.mode,
+      people: memberRows.filter((m) => m.kind === 'human').map((m) => String(m.display_name)),
+      agents: agentRows.map((a) => ({
+        id: a.id,
+        name: a.name,
+        role: a.role,
+        profile: a.profile,
+        status: a.status,
+        lastSeenAt: a.last_seen_at,
+        sessionStartedAt: a.session_started_at,
+        sessionEndedAt: a.session_ended_at,
+      })),
       settings: {
-        router: routerName,goal:settings.goal,routerPrompt:settings.routerPrompt,workerPrompt:settings.workerPrompt,delivery:settings.delivery,
-        members: memberRows.filter(m => String(m.role) !== 'human').map(m => String(m.display_name)),
+        router: routerName,
+        goal: settings.goal,
+        routerPrompt: settings.routerPrompt,
+        workerPrompt: settings.workerPrompt,
+        delivery: settings.delivery,
+        members: memberRows.filter((m) => String(m.role) !== 'human').map((m) => String(m.display_name)),
         acceptMode: String(settings.acceptMode ?? 'manual'),
         paused: settings.paused === true,
         sources: { workbench: true, a2a: true },
-        remoteMembers: agentRows.map(a => ({
-          ref: `agent:${String(a.id)}`, key: String(a.status) === 'active' ? 'pinned' : 'revoked', url: '/api/v1',
+        remoteMembers: agentRows.map((a) => ({
+          ref: `agent:${String(a.id)}`,
+          key: String(a.status) === 'active' ? 'pinned' : 'revoked',
+          url: '/api/v1',
         })),
         allowed: { github: [] },
       },
@@ -217,7 +274,7 @@ export class StateView {
       health: [],
       a2a: { enabled: true, address: null, health: {} },
       executor: {
-        bindings: tickets.flatMap(t => {
+        bindings: tickets.flatMap((t) => {
           const a = [...t.assignments].reverse().find(x => x.state !== 'ended')
           return a != null ? [{ member: a.member, ticketId: t.id, at: a.startedAt ?? t.updated_at }] : []
         }),

@@ -22,7 +22,12 @@ export interface HealthItem {
 }
 
 export class Watchdog {
-  constructor(private db: Db, private cfg: Config, private engine: Engine, private afterWrite: (projectId: string) => void) {}
+  constructor(
+    private db: Db,
+    private cfg: Config,
+    private engine: Engine,
+    private afterWrite: (projectId: string) => void,
+  ) {}
 
   async pass(projectId: string): Promise<void> {
     await this.expireEvals(projectId)
@@ -76,16 +81,38 @@ export class Watchdog {
   async health(projectId: string): Promise<HealthItem[]> {
     const out: HealthItem[] = []
     const cfg = this.cfg
-    const tickets = await this.db.query<{ id: string; title: string; ended: unknown; assignments: Array<{ member: string; state: string; startedAt?: string; report?: { state: string; at: string } }>; updated_at: string }>(
-      `SELECT id, title, ended, assignments, updated_at FROM tickets WHERE project_id = $1 ORDER BY created_at DESC LIMIT 100`, [projectId])
-    const router = await this.db.query(`SELECT a.name,a.last_seen_at,a.session_ended_at FROM agents a JOIN projects p ON p.id=a.project_id
+    const tickets = await this.db.query<{
+      id: string
+      title: string
+      ended: unknown
+      assignments: Array<{
+        member: string
+        state: string
+        startedAt?: string
+        report?: { state: string; at: string }
+      }>
+      updated_at: string
+    }>(
+      `SELECT id, title, ended, assignments, updated_at FROM tickets WHERE project_id = $1 AND ended IS NULL ORDER BY created_at DESC LIMIT 100`,
+      [projectId],
+    )
+    const router = await this.db.query(
+      `SELECT a.name,a.last_seen_at,a.session_ended_at FROM agents a JOIN projects p ON p.id=a.project_id
       WHERE a.project_id=$1 AND a.role='router' AND a.status='active'
-      ORDER BY (a.name = p.settings->>'router') DESC NULLS LAST, a.created_at LIMIT 1`, [projectId])
+      AND (a.name=COALESCE(NULLIF(p.settings->>'router',''),(SELECT name FROM agents WHERE project_id=$1 AND role='router' AND status='active' ORDER BY created_at LIMIT 1))
+       OR EXISTS(SELECT 1 FROM tickets t WHERE t.project_id=$1 AND t.ended IS NULL AND t.mandate->>'router'=a.name))
+      ORDER BY a.created_at`,
+      [projectId],
+    )
     if (router.length === 0) {
       out.push({ code: 'router-not-loaded', session: '未接入 Router AI 成员' })
-    } else {
-      const r = router[0] as Record<string, unknown>
-      if (r.session_ended_at != null || r.last_seen_at == null || Date.now() - new Date(String(r.last_seen_at)).getTime() > 30 * 60_000) {
+    }
+    for (const r of router) {
+      if (
+        r.last_seen_at == null ||
+        (r.session_ended_at != null && new Date(String(r.session_ended_at)) >= new Date(String(r.last_seen_at))) ||
+        Date.now() - new Date(String(r.last_seen_at)).getTime() > 30 * 60_000
+      ) {
         out.push({ code: 'router-not-loaded', session: String(r.name), reason: '总工未连接或已离线，请在对应的 Codex Cloud 环境中启动会话' })
       }
     }

@@ -42,7 +42,28 @@ export interface ThreadRow {
   meta: Record<string, unknown>
 }
 
+export type WorkKind = 'goal' | 'milestone'
+export interface Evidence {
+  method: string
+  test?: string
+  next: string
+  evidence?: string
+  untested?: string
+  before?: number
+  after?: number
+  unit?: string
+  direction?: 'lower' | 'higher'
+  run?: string
+  revision?: string
+}
+
 export interface Mandate {
+  kind?: WorkKind
+  step?: number
+  target?: number
+  question?: number
+  trashed?: { by: string; at: string; batch: string }
+  strict?: boolean
   router?: string
   parentId?: string
   creator?: string
@@ -91,7 +112,14 @@ export interface TicketRow {
   inputs: InputRecord[]
   assignments: AssignmentRecord[]
   delivery: { error: string; at: string } | null
-  latest_report: { state: ReportState; summary: string; at: string; question?: string } | null
+  latest_report: {
+    state: ReportState
+    summary: string
+    at: string
+    question?: string
+    evidence?: Evidence
+    author?: string
+  } | null
 }
 
 export interface DecisionRow {
@@ -140,6 +168,10 @@ export type TicketStage =
 
 export function ticketStage(t: TicketRow): TicketStage {
   if (t.ended !== null) return null
+  if (t.mandate.kind)
+    return t.latest_report?.state === 'ready'
+      ? { stage: 'person', action: 'review' }
+      : { stage: 'working', action: 'ongoing' }
   if (t.delivery !== null) return { stage: 'person', action: 'delivery' }
   const running = [...t.assignments].reverse().find(a => a.state !== 'ended')
   const latest = t.assignments.length > 0 ? t.assignments[t.assignments.length - 1] : undefined

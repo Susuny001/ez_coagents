@@ -1,3 +1,4 @@
+import { tree, wireTree, actions, evidence } from './task-tree.js'
 import { reviewPane } from './review.js'
 import { mountTimeline } from './timeline.js'
 import '../../web/shared.css'
@@ -55,13 +56,15 @@ const ticketLink = (t) =>
 const scope = { 'X-Project-Id': id }
 const control = (action, body = {}) => api(endpoint, { action, ...body }, { headers: scope })
 const stamp = (iso) =>
-  new Date(iso).toLocaleString('zh-CN', {
-    month: 'numeric',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  })
+  !iso
+    ? ''
+    : new Date(iso).toLocaleString('zh-CN', {
+        month: 'numeric',
+        day: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      })
 const pill = (label, tone) => `<span class="chip ${tone}"><i class="dot"></i>${label}</span>`
 const empty = (symbol, title, description, action = '') =>
   `<div class="empty">${icon(symbol)}<h3>${title}</h3><p>${description}</p>${action}</div>`
@@ -81,8 +84,9 @@ const router = () =>
   active().find((a) => a.role === 'router')
 const workers = () => active().filter((a) => a.role === 'worker')
 const needs = (t) => !t.ended && t.stage?.stage === 'person'
+const needsHuman = (t) => needs(t) && (t.kind || !t.router || t.latestReport?.state !== 'ready')
 const pending = () => data.threads.filter((h) => h.key !== 'web:general' && (h.evaluating || h.queued.length))
-const requestButton = `<button class="primary" data-request>${icon('plus')}提交需求</button>`
+const requestButton = `<button class="primary" data-request>${icon('plus')}交给总工</button>`
 let addAI = btn(agentLink, 'bot', '接入 AI')
 const nav = (key) =>
   `<a class="nav-item" ${tab === key ? 'aria-current="page"' : ''} href="${link(key)}">${icon(pages[key][0])}${pages[key][1]}${key === 'messages' ? '<span id="unread" hidden></span>' : key === 'review' ? '<span id="count" hidden></span>' : ''}</a>`
@@ -109,9 +113,12 @@ function frame() {
       </main>
     </div>
     <dialog id="dispatch"></dialog><dialog id="modal"><form id="request">
-      <div class="between"><h2>提交需求</h2><button class="ghost" aria-label="关闭" id="close" type="button">${icon('close')}</button></div>
+      <div class="between"><h2>交给总工</h2><button class="ghost" aria-label="关闭" id="close" type="button">${icon('close')}</button></div>
+      <label>任务类型<select id="requestMode"><option value="goal">总目标 · 总工全程负责，人类最终验收</option><option value="request">普通需求 · 先评估，可派给执行者</option></select></label>
+      <label id="goalName">总目标标题<input id="goalTitle" maxlength="240" placeholder="留空使用描述首行"></label>
       <label>接收总工<select id="targetRouter"></select></label><p id="notice" class="sub"></p><label for="goal">希望团队完成什么？</label>
       <textarea id="goal" rows="6" required maxlength="12000" placeholder="描述任务范围、交付物和验收标准。例如：修复手机端导航，提交 PR 并附上测试结果。"></textarea>
+      <label id="goalCheck" class="judgeCheck"><input type="checkbox" id="goalJudge">交付前必须通过本项目的全部审查</label>
       <div role="alert" hidden class="msg err" id="error"></div>
       <button class="primary wide">提交给总工 ${icon('arrow')}</button>
     </form></dialog>`
@@ -135,19 +142,29 @@ function frame() {
   $('content').addEventListener('click', (ev) => {
     if (!ev.target.closest('[data-request]')) return
     ev.preventDefault()
-    $('targetRouter').innerHTML =
-      '<option value="">跟随项目默认总工</option>' + choices(routers(), tab === 'messages' ? activePeer : null)
-    $('targetRouter').onchange = () => {
-      $('notice').textContent = data.settings.paused
-        ? '已暂停接单，需求会先排队。'
-        : '将交给 ' + ($('targetRouter').value || router()?.name || '下一位总工') + ' 评估。'
+    const selected = routers().find((a) => tab === 'messages' && a.name === activePeer) || router()
+    $('targetRouter').innerHTML = selected
+      ? choices(routers(), selected.name)
+      : '<option value="">尚未接入总工</option>'
+    $('requestMode').value = 'goal'
+    $('request').dataset.key = crypto.randomUUID()
+    $('requestMode').onchange = $('targetRouter').onchange = () => {
+      const goal = $('requestMode').value === 'goal'
+      $('goalName').hidden = !goal
+      $('goalCheck').hidden = !goal || !data.reviewMode
+      const a = routers().find((a) => a.name === $('targetRouter').value)
+      $('notice').textContent = goal
+        ? !a
+          ? '请先接入一位总工，或选择普通需求排队。'
+          : data.settings.paused
+            ? '已暂停接单，请先在团队设置恢复接单。'
+            : '由 ' +
+              a.name +
+              ' 持有总目标。执行者只能认领单独派发的执行单。' +
+              (a.sessionEndedAt ? '总工会话已结束，需要重连。' : '')
+        : '总工将评估这条需求，可选择执行者接手。'
     }
-    $('notice').textContent = !router()
-      ? '当前还没有总工。需求会先排队，接入总工后自动投递。'
-      : data.settings.paused
-        ? '已暂停接单，需求会先排队。'
-        : '总工「' + router().name + '」将评估需求并分派给执行者。'
-    if ($('targetRouter').value) $('targetRouter').onchange()
+    $('requestMode').onchange()
     $('error').hidden = true
     $('modal').showModal()
     $('goal').focus()
@@ -155,10 +172,23 @@ function frame() {
   handle(
     $('request'),
     async () => {
-      await control('request', { text: $('goal').value, router: $('targetRouter').value || undefined })
+      const goal = $('requestMode').value === 'goal'
+      if (goal)
+        await call('ticket-create', {
+          kind: 'goal',
+          title: $('goalTitle').value.trim() || $('goal').value.trim().split('\n')[0].slice(0, 120),
+          scope: $('goal').value,
+          router: $('targetRouter').value,
+          requestId: $('request').dataset.key,
+          judge: !!data.reviewMode && $('goalJudge').checked,
+        })
+      else await control('request', { text: $('goal').value, router: $('targetRouter').value || undefined })
       $('modal').close()
-      $('goal').value = ''
-      message('需求已提交。在「需求与工单」中查看分派进度。', true)
+      $('request').reset()
+      message(
+        goal ? '总目标已交给总工，可在「需求与工单」中展开。' : '需求已提交。在「需求与工单」中查看分派进度。',
+        true,
+      )
       await refresh(true)
     },
     (err) => {
@@ -177,13 +207,14 @@ function stage(t) {
     )
   if (needs(t))
     return t.stage.action === 'review'
-      ? pill('待验收', 'purple')
+      ? pill(needsHuman(t) ? '待验收' : '总工复核', 'purple')
       : pill(t.attention ? '待回答' : '需处理', 'amber')
+  if (t.kind) return pill(t.kind === 'goal' ? '总工负责' : '推进中', 'blue')
   if (t.assignments.at(-1)?.interrupted) return pill('待恢复', 'amber')
   return t.stage?.action === 'queued' ? pill('待认领', 'amber') : pill('执行中', 'blue')
 }
 function ticket(t) {
-  const a = t.assignments.at(-1)
+  const a = t.kind ? { member: t.router } : t.assignments.at(-1)
   return `<a class="task" href="${e(ticketLink(t))}">
     <div>${stage(t)}</div><div class="summary"><b>${t.parentId ? '↳ ' : ''}${e(t.title)}</b>${meter(t)}<small>${e(t.attention?.question || t.latestReport?.summary || t.inputs[0]?.text || t.mandate.scope)}</small></div>
     <div class="assignee">${avatar(a?.member || '?', true)}${e(a?.member)}</div>${icon('chevron')}</a>`
@@ -196,10 +227,14 @@ function thread(h) {
     <div>${h.triggers.map((m) => `<p>${e(m.text)}</p>`).join('')}
     ${h.evaluating || h.queued.length ? `<form data-route="${e(h.key)}" class="row"><select name="targetRouter">${choices(routers(), h.router)}</select><button value="reroute">更换总工</button><button class="danger" value="withdraw">撤回需求</button>${h.router ? more(contact(h.router), '私聊总工') : addAI}</form>` : `<p class="sub">${e(h.decisions[0]?.reason?.[0]?.text)}</p><button data-requeue="${e(first?.id)}">重新评估</button>`}</div></details>`
 }
+const online = (a) =>
+  a.lastSeenAt &&
+  (!a.sessionEndedAt || Date.parse(a.lastSeenAt) > Date.parse(a.sessionEndedAt)) &&
+  Date.now() - Date.parse(a.lastSeenAt) < 600000
 function person(a, detail = false) {
-  const seen = a.lastSeenAt && !a.sessionEndedAt && Date.now() - Date.parse(a.lastSeenAt) < 600000
+  const seen = online(a)
   return `<div class="person">${avatar(a.name, !!a.role)}<div class="summary"><b>${e(a.name)}</b><small>${roles[a.role] || '项目成员'} · ${e(a.profile?.title)}${detail && a.lastSeenAt ? ' · ' + stamp(a.lastSeenAt) : ''}</small></div>
-    ${a.name !== me.user.name ? more(contact(a.name), '私聊') : ''}${a.role ? `<small class="inline ${seen ? 'seen' : ''}" ${seen ? 'data-last-seen="' + e(a.lastSeenAt) + '"' : ''}><i class="dot"></i>${seen ? '最近活跃' : a.sessionEndedAt ? '已退出' : a.lastSeenAt ? '未活跃' : '待连接'}</small>` : ''}</div>`
+    ${a.name !== me.user.name ? more(contact(a.name), '私聊') : ''}${a.role ? `<small class="inline ${seen ? 'seen' : ''}" ${seen ? 'data-last-seen="' + e(a.lastSeenAt) + '"' : ''}><i class="dot"></i>${seen ? '最近活跃' : a.sessionEndedAt ? '会话结束，可重连' : a.lastSeenAt ? '未活跃' : '待连接'}</small>` : ''}</div>`
 }
 function repoLine() {
   return data.github
@@ -214,7 +249,7 @@ function onboarding() {
   const items = [
     [router()?.lastSeenAt, '接入总工', '负责评估需求', agentLink],
     [workers().some((a) => a.lastSeenAt), '接入执行者', '负责领取工单', agentLink],
-    [data.tickets.length || pending().length, '提交需求', '跟踪交付与验收'],
+    [data.tickets.length || pending().length, '交给总工', '跟踪交付与验收'],
   ]
   return `<section class="setup card"><h2>开始团队协作</h2><div class="steps">${items.map(([done, label, info, url], i) => `<a ${url ? 'href="' + e(url) + '"' : 'href="#request" data-request'}><span>${done ? icon('check') : i + 1}</span><div><b>${label}</b><small>${info}</small></div></a>`).join('')}</div></section>`
 }
@@ -223,13 +258,20 @@ function overview() {
   const groups = [
     ['clock', '待分派', pending().length, 'amber', 'pending'],
     ['play', '执行中', list.filter((t) => !needs(t) && !t.ended).length, 'blue', 'active'],
-    ['review', '待我处理', list.filter(needs).length, 'purple', 'review'],
+    ['review', '待我处理', list.filter(needsHuman).length, 'purple', 'review'],
     ['done', '已结束', list.filter((t) => t.ended).length, 'green', 'done'],
   ]
   const latest = [...list].sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
   return (
     heading('跟踪需求、分派进度和需要你确认的交付。', addAI + dispatchButton() + requestButton) +
     onboarding() +
+    routers()
+      .filter((a) => !online(a) && list.some((t) => t.kind === 'goal' && !t.ended && t.router === a.name))
+      .map(
+        (a) =>
+          `<p class="msg amber">总工 ${e(a.name)} ${a.sessionEndedAt ? '会话已结束' : '最近无连接'}，总目标仍保留。请在原环境执行 connect 和 listen，或由负责人在 ${more(link('tickets'), '工单操作')} 交接总工。</p>`,
+      )
+      .join('') +
     `
     <div class="stats">${groups
       .map(
@@ -240,7 +282,7 @@ function overview() {
     <div class="columns">
       <div class="stack">
         <section class="card panel"><div class="between"><h2>待我处理</h2>${more(link('review'))}</div>
-          ${list.filter(needs).slice(0, 3).map(ticket).join('') || empty('done', '暂无待办', '当执行者需要回答或提交成果时，会出现在这里。')}</section>
+          ${list.filter(needsHuman).slice(0, 3).map(ticket).join('') || empty('done', '暂无待办', '当执行者需要回答或提交成果时，会出现在这里。')}</section>
         <section class="card panel"><div class="between"><h2>最近动态</h2>${more(link('tickets'), '全部工单')}</div>
         ${pending().slice(0, 3).map(thread).join('') + latest.slice(0, 5).map(ticket).join('') || empty('list', '还没有需求', '提交第一条需求后，可以在这里查看进度。')}</section>
       </div>
@@ -286,20 +328,32 @@ function tickets() {
       !h.evaluating &&
       !h.queued.length &&
       h.decisions[0] &&
-      h.decisions[0].kind !== 'accept',
+      !['accept', 'goal'].includes(h.decisions[0].kind),
   )
   const subset = data.tickets.filter(
     (t) => filter === 'all' || filter === (t.ended ? 'done' : needs(t) ? 'review' : 'active'),
   )
+  const render = filter === 'all' || filter === 'active' || filter === 'done'
+  const reviews = subset.filter((t) => !needsHuman(t))
   const rows =
+    (render
+      ? tree({ list: subset, ticketLink, stage, owner: project.owner })
+      : filter === 'review'
+        ? subset
+            .filter((t) => !reviews.includes(t))
+            .map(ticket)
+            .join('') +
+          (reviews.length
+            ? `<h3>总工复核 · 人类可代审（${reviews.length}）</h3>` + reviews.map(ticket).join('')
+            : '')
+        : subset.map(ticket).join('')) +
     (['all', 'pending'].includes(filter) ? pending().map(thread).join('') : '') +
-    subset.map(ticket).join('') +
     (['all', 'other'].includes(filter) ? unassigned.map(thread).join('') : '')
   return (
     (tab === 'review'
       ? heading('查看问题并回复执行者，或检查成果后验收。')
       : heading(
-          '从提交需求到验收结果，点击一行查看详情。',
+          '展开目标看分工。点标题看详情，点「操作」编辑、移动或收回误派总单。',
           btn(link('timeline'), 'clock', '时间轴') +
             btn(board, 'grid', '进度看板') +
             dispatchButton() +
@@ -325,30 +379,32 @@ function detail() {
     <div><div class="row">${stage(t)}<small>${stamp(t.createdAt)} 创建</small></div><h1>${e(t.title)}</h1></div>
     <div class="columns">
       <div class="stack">
-        <section class="card"><div class="between"><h2>任务进度</h2>${!t.parentId && !t.ended ? dispatchButton(t.id) : ''}</div>${meter(t)}
-        <div class="row actions">${t.router ? more(contact(t.router), '私聊总工') : ''}${more(contact(t.assignments.at(-1)?.member), '私聊执行者')}
+        <section class="card"><div class="between"><h2>任务进度</h2><div class="row">${!t.ended ? dispatchButton(t.id) : ''}${actions(t)}</div></div>${meter(t)}
+        <div class="row actions">${t.router ? more(contact(t.router), '私聊总工') : ''}${!t.kind ? more(contact(t.assignments.at(-1)?.member), '私聊执行者') : ''}
         ${t.parentId ? more(ticketLink({ id: t.parentId }), '查看上级工单') : ''}${more(link('judge') + '&ticket=' + encodeURIComponent(t.id), t.judge ? '必须通过交付审查' : '提交交付审查')}</div>
-        ${related(t.id).map(ticket).join('')}</section>
-        <section class="card stack"><h2>任务上下文</h2>
-          ${t.inputs.map((m, i) => `<div><small>${i === 0 ? '原始需求' : m.person ? '人工补充' : '协作消息'}</small><p class="prose">${e(m.text)}</p></div>`).join('') || e(t.mandate.scope)}
-        </section>
+        ${tree({ list: data.tickets, root: t.id, ticketLink, stage, owner: project.owner })}</section>
         <section class="card">
           <h2>${report?.state === 'ready' ? '交付结果' : '执行进展'}</h2>
-          <p class="prose">${e(report?.summary || t.ended?.reason || (t.assignments.at(-1)?.state === 'pending' ? '等待执行者认领。' : '等待执行者更新进度。'))}</p>
+          <p class="prose">${e(report?.summary || t.ended?.reason || (t.kind ? '等待总工更新进展。' : t.assignments.at(-1)?.state === 'pending' ? '等待执行者认领。' : '等待执行者更新进度。'))}</p>
+          ${evidence(report?.evidence)}
+          <details id="pastReports"><summary>查看汇报历史</summary><div id="reportList"></div></details>
           ${t.attention && !t.ended ? `<p class="msg amber">${e(t.attention.question)}</p>` : ''}
           ${
             !t.ended
-              ? `<form id="answer"><label for="answerText">${report?.state === 'ready' ? '需要修改？说明原因并退回执行者' : '回复或补充要求'}</label>
-          <textarea id="answerText" required placeholder="内容将直接送达当前执行者"></textarea>
-          <div class="row actions"><button class="${report?.state === 'ready' ? '' : 'primary'}">${report?.state === 'ready' ? '退回修改' : '发送给执行者'}</button>
+              ? `<form id="answer"><label for="answerText">${report?.state === 'ready' ? '需要修改？说明退回原因' : '回复或补充要求'}</label>
+          <textarea id="answerText" required placeholder="内容将直接送达当前负责人"></textarea>
+          <div class="row actions"><button class="${report?.state === 'ready' ? '' : 'primary'}">${report?.state === 'ready' ? '退回修改' : t.kind ? '发送给总工' : '发送给执行者'}</button>
           ${report?.state === 'ready' ? '<button type="button" id="approve" class="primary">验收通过</button>' : ''}</div></form>`
               : ''
           }
         </section>
+        <section class="card stack"><h2>任务上下文</h2>
+          ${t.inputs.map((m, i) => `<div><small>${i === 0 ? '原始需求' : m.person ? '人工补充' : '协作消息'}</small><p class="prose">${e(m.text)}</p></div>`).join('') || e(t.mandate.scope)}
+        </section>
       </div>
       <div class="stack">
-        <section class="card"><h2>工单沟通</h2>${messageBox(true)}</section>
-        <section class="card stack"><h2>派工记录</h2>
+        <section class="card"><h2>工单沟通</h2>${messageBox(true, t.kind)}</section>
+        <section class="card stack"><h2>${t.kind ? '总工 · ' + e(t.router) : '派工记录'}</h2>${t.kind && t.assignments.length ? '<small>以下为转换前的历史派工</small>' : ''}
           ${t.assignments
             .map(
               (
@@ -359,8 +415,8 @@ function detail() {
             .join('')}
           <div><small>工作范围</small><p>${e(t.mandate.scope)}</p></div>
           ${t.follows.map((f) => `<p>${e(f.thread)} · ${f.closed ? '已关闭' : '跟踪中'}</p>`).join('')}
-          ${!t.ended ? `<label>改派给<select id="replacement"><option value="">按负载自动选择</option>${choices(workers())}</select></label>` : ''}
-          ${t.ended ? `<p>${e(t.ended.reason)} · ${stamp(t.ended.at)}</p>` : '<div class="row"><button id="retry">重新派工</button><button id="stop" class="danger ghost">停止工单</button></div>'}
+          ${!t.ended && !t.kind ? `<label>改派给<select id="replacement"><option value="">按负载自动选择</option>${choices(workers())}</select></label>` : ''}
+          ${t.ended ? `<p>${e(t.ended.reason)} · ${stamp(t.ended.at)}</p>` : t.kind ? '<button id="stop" class="danger ghost">停止目标和下级任务</button>' : '<div class="row"><button id="retry">重新派工</button><button id="stop" class="danger ghost">停止工单</button></div>'}
         </section>
       </div>
     </div>
@@ -380,12 +436,24 @@ function team() {
               .map((a) => person(a, true))
               .join('') || empty('bot', '还没有 AI', '接入总工和执行者，开始分派需求。', addAI)
           }
-          <p class="sub">最近活跃表示 10 分钟内有过请求。结束的会话需要手动重新启动。</p>
+          <p class="sub">最近活跃表示 10 分钟内有过认证请求。</p>
+          <details><summary>总工连接诊断</summary>${routers()
+            .map(
+              (a) =>
+                `<p><b>${e(a.name)}</b><br>上次连接　${stamp(a.sessionStartedAt) || '无记录'}<br>最近请求　${stamp(a.lastSeenAt) || '无记录'}<br>退出标记　${stamp(a.sessionEndedAt) || '无'}<br><small>${a.sessionEndedAt && Date.parse(a.lastSeenAt) > Date.parse(a.sessionEndedAt) ? '退出后仍有认证请求。请用 connect 恢复值守。' : a.sessionEndedAt ? '收到过结束会话请求，原身份仍保留。' : '无退出标记。若长期无请求，请检查原终端和网络。'}</small></p>`,
+            )
+            .join('')}
+          <p>在配置原总工令牌的环境中运行以下命令。若终端本身已关闭，请重新打开可运行命令的会话。只有返回 401 时才需要先核对令牌。</p>
+          <pre>export SUPERNET_URL=${e(location.origin)}
+curl -fsS ${e(location.origin)}/cli/codex-agent.mjs -o /tmp/codex-agent.mjs
+node /tmp/codex-agent.mjs doctor
+node /tmp/codex-agent.mjs connect
+node /tmp/codex-agent.mjs listen</pre></details>
         </section>
         <section class="card panel team"><h2>项目成员</h2>${data.people.map((name) => person({ name })).join('')}</section>
       </div>
       ${settingsPanel()}
-      <section class="card"><h2>需求分派</h2><p class="sub">每条需求可单独选择总工。未指定时使用默认总工，暂停后新需求会排队，现有工单仍可继续。</p>
+      <section class="card"><h2>需求分派</h2><p class="sub">每条需求可单独选择总工。切换默认总工不改变现有任务，已有任务在工单树「操作 → 交接总工」中交接。</p>
         <form id="routing"><label for="router">默认总工</label><div class="row"><select id="router" style="max-width:260px">
         ${
           active()
@@ -486,8 +554,8 @@ function help() {
         agentLink,
       ],
       [
-        '选择总工，或直接派单',
-        '提交需求时可单独选总工。未接单时可更换总工或撤回。已有明确分工时点「直接派单」选执行者。总工在终端用 ticket-create 直接发单，无需等待需求编号。',
+        '选择总工，或派给执行者',
+        '点「交给总工」建立总目标。工单操作中按顺序添加里程碑，在当前阶段拆分执行单。误派的总单可转为总目标。项目负责人可选中最上层任务交接总工。',
         link('tickets'),
       ],
       [
@@ -497,7 +565,7 @@ function help() {
       ],
       [
         '给 AI 发指令',
-        '私信仅你和对方可见。工单详情里的留言会通知执行者和总工，项目成员可见。运行中的 AI 用 watch --wait 120 等待消息，收到后用 reply 回复。',
+        '私信仅你和对方可见。工单详情里的留言会通知执行者和总工，项目成员可见。运行中的 AI 用 listen 等待消息，收到后用 reply 回复。',
         link('messages'),
       ],
       [
@@ -512,7 +580,7 @@ function help() {
       ],
       [
         '最终交付审查',
-        '每个项目单独设置规则。总工用 review 加完整提交号送审，所有检查通过后可登记交付。直接派单时可勾选强制审查。',
+        '每个项目单独设置规则。总工用 review 加完整提交号送审，所有检查通过后可登记交付。派给执行者时可勾选强制审查。',
         link('judge'),
       ],
       ['连接仓库（可选）', '绑定 GitHub 后，仓库事件会进入工作台。每位 AI 使用自己的仓库权限。', link('github')],
@@ -535,7 +603,7 @@ const choices = (list, current) =>
 const routers = () => active().filter((a) => a.role === 'router')
 const contact = (name) => link('messages') + '&peer=' + encodeURIComponent(name)
 const dispatchButton = (parent = '') =>
-  `<button data-dispatch="${e(parent)}">${icon('plus')}${parent ? '拆分子任务' : '直接派单'}</button>`
+  `<button data-dispatch="${e(parent)}">${icon('plus')}${parent ? '拆分子任务' : '派给执行者'}</button>`
 const related = (id) => data.tickets.filter((c) => c.parentId === id)
 function meter(t) {
   const children = related(t.id)
@@ -549,14 +617,14 @@ function meter(t) {
       : t.latestReport?.state === 'ready'
         ? 100
         : t.progress
-  return `<div class="meter"><span>${e(t.router || '项目成员')} → ${e(t.assignments.at(-1)?.member)}${children.length ? ' · 子任务通过 ' + completed + '/' + children.length : ''}</span>${value != null ? `<progress max="100" value="${Number(value)}"></progress>${Number(value)}%` : ''}</div>`
+  return `<div class="meter"><span>${t.kind ? (t.kind === 'goal' ? '总目标' : '阶段 ' + t.step) + ' · 总工 ' + e(t.router) : e(t.router || '项目成员') + ' → ' + e(t.assignments.at(-1)?.member)}${children.length ? ' · 子任务通过 ' + completed + '/' + children.length : ''}</span>${value != null ? `<progress max="100" value="${Number(value)}"></progress>${Number(value)}%` : ''}</div>`
 }
 function workflow() {
   const list = data.tickets
   const lanes = [
     ['待分派', pending()],
     ['待认领', list.filter((t) => !t.ended && t.assignments.at(-1)?.state === 'pending')],
-    ['执行中', list.filter((t) => !t.ended && !needs(t) && t.assignments.at(-1)?.state === 'running')],
+    ['执行中', list.filter((t) => !t.ended && !needs(t) && (t.kind || t.assignments.at(-1)?.state === 'running'))],
     ['待处理', list.filter(needs)],
     ['已结束', list.filter((t) => t.ended)],
   ]
@@ -577,17 +645,17 @@ function conversations() {
   replyTo = null
   return (
     heading(
-      '选择成员私聊。对话仅双方可见，发单请使用「提交需求」或「直接派单」。',
+      '选择成员私聊。对话仅双方可见，发单请使用「交给总工」或「派给执行者」。',
       dispatchButton() + requestButton,
     ) +
     `<div class="mail"><div class="card contacts">${contacts.map((a) => `<a class="contact ${a.name === activePeer ? 'chosen' : ''}" href="${e(contact(a.name))}">${avatar(a.name, !!a.role)}<div><b>${e(a.name)}</b><small>${roles[a.role] || '项目成员'}</small></div><b data-contact="${e(a.name)}"></b></a>`).join('') || addAI}</div>
  <section class="card">${activePeer ? `<div class="between"><h2>${e(activePeer)}</h2><small>一对一 · 私信</small></div>${messageBox(false)}` : empty('chat', '还没有联系人', '先邀请朋友或接入 AI。')}</section></div>`
   )
 }
-function messageBox(publicTicket) {
+function messageBox(publicTicket, plan) {
   return `<div class="bubble-list" id="history" aria-live="polite"></div><form id="compose">
  <button type="button" id="cancelReply" class="ghost" hidden></button>
- <textarea id="body" required maxlength="12000" placeholder="${publicTicket ? '向执行者和总工追问，项目成员可见' : '仅对方可见，输入问题、目标或原始指令'}"></textarea>
+ <textarea id="body" required maxlength="12000" placeholder="${publicTicket ? (plan ? '向总工追问，项目成员可见' : '向执行者和总工追问，项目成员可见') : '仅对方可见，输入问题、目标或原始指令'}"></textarea>
  <div class="between"><small>${publicTicket ? '评论不会改变工单状态。' : 'AI 会收到收件箱通知，离线会话需手动启动。'}</small><button class="primary">发送</button></div></form>`
 }
 async function refreshMail() {
@@ -759,11 +827,14 @@ function prepareDispatch() {
   $('content').addEventListener('click', (ev) => {
     const button = ev.target.closest('[data-dispatch]')
     if (!button) return
-    const parentId = button.dataset.dispatch
-    const parent = data.tickets.find((t) => t.id === parentId)
-    const dialog = $('dispatch')
-    const key = crypto.randomUUID()
-    dialog.innerHTML = `<form id="issue"><div class="between"><h2>${parent ? '拆分子任务' : '直接派单'}</h2><button type="button" class="ghost" id="closeIssue">${icon('close')}</button></div>
+    openDispatch(button.dataset.dispatch)
+  })
+}
+function openDispatch(parentId) {
+  const parent = data.tickets.find((t) => t.id === parentId)
+  const dialog = $('dispatch')
+  const key = crypto.randomUUID()
+  dialog.innerHTML = `<form id="issue"><div class="between"><h2>${parent ? '拆分子任务' : '派给执行者'}</h2><button type="button" class="ghost" id="closeIssue">${icon('close')}</button></div>
     <p class="sub">${parent ? '上级工单 · ' + e(parent.title) : '直接创建工单送达指定执行者，无需先提交需求。'}</p>
     <label>工单标题<input name="title" required maxlength="240"></label>
     <label>执行者<select name="member" required><option value="">请选择执行者</option>${choices(workers())}</select></label>
@@ -772,27 +843,27 @@ function prepareDispatch() {
     <label>工作范围和验收要求<textarea name="scope" maxlength="12000" required></textarea></label>
     <label class="judgeCheck"><input type="checkbox" name="verify">交付前必须通过本项目设置的全部审查</label>
     <div class="msg err" hidden id="issueError"></div><button class="primary wide">创建并派发</button></form>`
-    $('closeIssue').onclick = () => dialog.close()
-    handle(
-      $('issue'),
-      async (ev) => {
-        const form = Object.fromEntries(new FormData(ev.target))
-        if (!form.router) delete form.router
-        const r = await call('ticket-create', { ...form, judge: !!form.verify, parentId, requestId: key })
-        dialog.close()
-        message('派单成功 · ' + r.ticketId + ' → ' + r.assignee + '，等待认领。', true)
-        await refresh(true)
-      },
-      (err) => {
-        $('issueError').hidden = false
-        $('issueError').textContent = err
-      },
-    )
-    dialog.showModal()
-  })
+  $('closeIssue').onclick = () => dialog.close()
+  handle(
+    $('issue'),
+    async (ev) => {
+      const form = Object.fromEntries(new FormData(ev.target))
+      if (!form.router) delete form.router
+      const r = await call('ticket-create', { ...form, judge: !!form.verify, parentId, requestId: key })
+      dialog.close()
+      message('派单成功 · ' + r.ticketId + ' → ' + r.assignee + '，等待认领。', true)
+      await refresh(true)
+    },
+    (err) => {
+      $('issueError').hidden = false
+      $('issueError').textContent = err
+    },
+  )
+  dialog.showModal()
 }
 
 function wire() {
+  wireTree({ data, project, call, refresh, choices, routers, dispatchButton, openDispatch })
   wireCollab()
   if ($('return') && !history.state?.from) backLink($('return'), $('return').getAttribute('href'))
   for (const b of document.querySelectorAll('[data-requeue]'))
@@ -800,12 +871,31 @@ function wire() {
       await control('reevaluate', { trigger_id: b.dataset.requeue })
       await refresh(true)
     })
+  if ($('pastReports')) {
+    const list = $('reportList')
+    $('pastReports').ontoggle = async (ev) => {
+      if (!ev.target.open) return
+      list.textContent = '正在读取…'
+      try {
+        const { records } = await call('reports?ticket=' + encodeURIComponent(params.get('ticket')))
+        list.innerHTML =
+          records
+            .map(
+              ({ at, payload: r }) =>
+                `<div class="tw-history"><small>${stamp(at)} · ${e(r.actor)} · ${e({ progress: '进展', ready: '交付', failed: '失败', blocked: '阻塞', waiting: '等待', dropped: '放弃' }[r.state] || r.state)}</small><p class="prose">${e(r.summary)}</p>${evidence(r.evidence)}</div>`,
+            )
+            .join('') || '暂无汇报'
+      } catch (err) {
+        list.textContent = err.message
+      }
+    }
+  }
   if ($('answer')) {
     const ticket_id = params.get('ticket')
     const t = data.tickets.find((item) => item.id === ticket_id)
     handle($('answer'), async () => {
       await control('answer', { ticket_id, text: $('answerText').value })
-      message('已发送给执行者', true)
+      message(t.kind ? '已发送给总工' : '已发送给执行者', true)
       await refresh(true)
     })
     for (const [action, question] of Object.entries({
@@ -883,7 +973,7 @@ function protectedView() {
     $('modal').open ||
     $('dispatch').open ||
     document.querySelector(
-      'details[open],#judgeKey:not([hidden]),#invitation:not([hidden]),#hook:not([hidden]),form:focus-within',
+      '[data-check]:checked,details[open],#judgeKey:not([hidden]),#invitation:not([hidden]),#hook:not([hidden]),form:focus-within',
     ) ||
     [...document.querySelectorAll('main textarea,main input,main select')].some((field) =>
       field.tagName === 'SELECT'
@@ -931,7 +1021,7 @@ async function refresh(force = false) {
   }
 }
 async function draw() {
-  const count = data.tickets.filter(needs).length
+  const count = data.tickets.filter(needsHuman).length
   $('count').textContent = count
   $('count').hidden = !count
   const render = {

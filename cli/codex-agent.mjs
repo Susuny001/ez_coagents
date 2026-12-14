@@ -26,11 +26,12 @@
  *   bind-thread <ticketId> <线程key> [--own]    绑定线程（如自己开的 PR）
  *   heartbeat <started|ended|alive>
  *   state save -- <备注/状态>   state load
- *   exit -- <备注>
+ *   exit [--confirm-exit] -- <交接摘要>
+ *   完整工作流见 help，目标由总工负责，执行单交 Worker。
  */
 import { spawn } from 'node:child_process'
 import { setTimeout as delay } from 'node:timers/promises'
-const VERSION = '2.0.0'
+const VERSION = '3.0.0'
 
 function env(name, fallback) {
   const v = process.env[name]
@@ -103,7 +104,7 @@ async function api(path, body) {
     text = await res.text()
   }
   if (status === 401) {
-    console.error('令牌无效或已吊销，请核对 SUPERNET_TOKEN 或在接入页重置令牌')
+    console.error('HTTP 401 · 令牌无效或已吊销，请核对 SUPERNET_TOKEN 或在接入页重置令牌')
     process.exit(2)
   }
   let json
@@ -135,12 +136,30 @@ async function main() {
       text = true
       continue
     }
-    if (arg === '--own' || arg === '--judge' || arg === '--failed') {
+    if (
+      arg === '--own' ||
+      arg === '--judge' ||
+      arg === '--failed' ||
+      ['--submit', '--confirm-exit', '--strict'].includes(arg)
+    ) {
       options.set(arg, true)
       continue
     }
     if (
       [
+        '--target',
+        '--method',
+        '--test',
+        '--evidence',
+        '--next',
+        '--before',
+        '--after',
+        '--direction',
+        '--unit',
+        '--untested',
+        '--at',
+        '--run',
+        '--revision',
         '--ms',
         '--request-id',
         '--progress',
@@ -161,21 +180,49 @@ async function main() {
     } else if (arg.startsWith('--') && !text) throw new Error(`未知参数 ${arg}`)
     else (text ? words : positional).push(arg)
   }
+  const fields = [
+    'method',
+    'test',
+    'evidence',
+    'next',
+    'before',
+    'after',
+    'direction',
+    'unit',
+    'untested',
+    'run',
+    'revision',
+  ]
+  const proof = fields.some((k) => has('--' + k))
+    ? Object.fromEntries(
+        fields
+          .filter((k) => has('--' + k))
+          .map((k) => [k, ['before', 'after'].includes(k) ? Number(opt('--' + k)) : opt('--' + k)]),
+      )
+    : undefined
   switch (cmd) {
     case '--help':
     case 'help':
     case '-h':
     case undefined:
       console.log(`codex-agent v${VERSION} · 所有命令前加 node /tmp/codex-agent.mjs
-连接   connect | status | watch [--wait 120] | inbox | inbox-read 通知ID
+连接   doctor | connect | status | watch [--wait 120] | inbox | inbox-read 通知ID
+总目标 goal-create --title 标题 --scope 验收标准 --request-id 唯一键 [--judge] 或 decide 触发ID --kind goal --title 标题 --scope 范围
+里程碑 goal-create --kind milestone --parent 总目标ID --title 阶段名 --scope 条件 --request-id 唯一键 [烧饼专用 --question 4 --target 500]
+汇总   goal-report 目标ID [--submit] --method 做法 --test 测试及结论 --evidence 路径 --next 下一步 [--run 审查ID] -- 摘要
+审批   approve 执行单ID --at 报告时间 -- 依据 | return 执行单ID --at 报告时间 -- 修改要求
+管理   edit 工单ID --title 标题 --scope 范围 | move 工单ID... --parent 新上级ID
+值守   listen 直到有消息返回。处理后重开，获准交班时 exit --confirm-exit -- 交接摘要
 派新单 ticket-create --member 执行者 --title 标题 --scope 范围 --request-id 唯一键 [--parent 工单ID] [--judge]
 接需求 decide 触发ID --kind accept --member 执行者 --title 标题 --scope 范围 [--judge]
 撤回   recall 工单ID -- 理由
 认领   ack 派工ID | ticket 工单ID
 汇报   report 工单ID progress --progress 42 -- 描述  （也可用 blocked、waiting、ready、failed、dropped）
+证据   report 工单ID ready --method 做法 --test 测试及结论 --evidence 路径 --next 下一步 [--before 520 --after 480 --unit 秒 --direction lower] -- 摘要
+未测   report 工单ID progress --method 做法 --untested 未测原因 --next 下一步 -- 摘要
 时间轴 trace 工单ID tool|llm --ms 实测毫秒 [--failed] -- 公开摘要
 私信   dm 名字 -- 正文 | messages [名字] | reply 消息ID -- 正文
-工单   comment 工单ID -- 正文 | comments 工单ID
+工单   comment 工单ID -- 正文 | comments 工单ID | reports 工单ID
 审查   review 完整提交SHA [工单ID] | results [审查ID] | deliver 审查ID
 其他   message | bind-thread | read | handback | state | heartbeat | exit，完整参数见文件头`)
       break
@@ -192,12 +239,57 @@ async function main() {
         ).json,
       )
       break
+    case 'edit':
+    case 'move':
+      out(
+        (
+          await api('/agent/tasks', {
+            ids: positional,
+            action: cmd,
+            parentId: opt('--parent'),
+            title: opt('--title'),
+            scope: opt('--scope'),
+          })
+        ).json,
+      )
+      break
+    case 'approve':
+    case 'return':
+      out(
+        (
+          await api('/agent/assess', {
+            ticketId: positional[0],
+            action: cmd,
+            reportAt: opt('--at'),
+            reason: freeText(),
+          })
+        ).json,
+      )
+      break
+    case 'goal-report':
+      out(
+        (
+          await api('/agent/goal-report', {
+            ticketId: positional[0],
+            summary: freeText(),
+            evidence: proof,
+            submit: has('--submit'),
+          })
+        ).json,
+      )
+      break
+    case 'goal-create':
     case 'ticket-create': {
-      for (const field of ['--title', '--member', '--scope', '--request-id'])
+      if (cmd === 'ticket-create' && opt('--kind')) throw new Error('规划目标请使用 goal-create，无需执行者')
+      for (const field of ['--title', ...(cmd === 'ticket-create' ? ['--member'] : []), '--scope', '--request-id'])
         if (!opt(field)) throw new Error('缺少 ' + field)
       out(
         (
           await api('/agent/ticket-create', {
+            kind: cmd === 'goal-create' ? opt('--kind') || 'goal' : undefined,
+            strict: has('--strict'),
+            target: has('--target') ? Number(opt('--target')) : undefined,
+            question: has('--question') ? Number(opt('--question')) : undefined,
             title: opt('--title'),
             member: opt('--member'),
             scope: opt('--scope'),
@@ -224,6 +316,9 @@ async function main() {
     case 'results':
       out((await api('/agent/judge' + (positional[0] ? '?id=' + encodeURIComponent(positional[0]) : ''))).json)
       break
+    case 'reports':
+      out((await api('/agent/reports?ticket=' + encodeURIComponent(positional[0] || ''))).json)
+      break
     case 'messages':
       out(
         (await api('/agent/messages' + (positional[0] ? '?peer=' + encodeURIComponent(positional[0]) : ''))).json,
@@ -240,14 +335,26 @@ async function main() {
       out((await api('/agent/messages', { [field]: positional[0], text: freeText() })).json)
       break
     }
+    case 'listen':
     case 'watch':
     case 'loop':
     case 'inbox': {
       const wait = Number(opt('--wait') ?? (cmd === 'watch' ? 120 : 0))
       if (!Number.isFinite(wait) || wait < 0 || wait > 300) throw new Error('等待时间应在 0 到 300 秒之间')
-      const deadline = Date.now() + wait * 1000
+      const deadline = cmd === 'listen' ? Infinity : Date.now() + wait * 1000
+      let failures = 0
       while (true) {
-        const inbox = (await api('/agent/inbox')).json
+        let inbox
+        try {
+          inbox = (await api('/agent/inbox')).json
+          failures = 0
+        } catch (err) {
+          if (cmd !== 'listen' || !/(?:网络连接失败|无法连接|HTTP (?:429|5\d\d))/.test(err.message)) throw err
+          const seconds = Math.min(60, 3 * 2 ** failures++)
+          console.error('收件箱暂时不可达，将在 ' + seconds + ' 秒后重试。' + err.message)
+          await delay(seconds * 1000)
+          continue
+        }
         if (inbox.count || Date.now() >= deadline) {
           out(inbox)
           break
@@ -256,11 +363,23 @@ async function main() {
       }
       break
     }
+    case 'doctor': {
+      if (!base) throw new Error('当前终端缺少 SUPERNET_URL，请使用协作站的 HTTPS 地址')
+      if (!token) throw new Error('当前终端缺少 SUPERNET_TOKEN，请在原总工环境运行，勿把令牌粘贴到聊天')
+      out((await api('/agent/doctor')).json)
+      break
+    }
     case 'connect': {
-      const overview = (await api('/agent/overview')).json
-      const state = (await api('/agent/state')).json.state
-      const inbox = (await api('/agent/inbox')).json.messages
       await api('/agent/heartbeat', { session: 'started' })
+      const [
+        { json: overview },
+        {
+          json: { state },
+        },
+        {
+          json: { messages: inbox },
+        },
+      ] = await Promise.all([api('/agent/overview'), api('/agent/state'), api('/agent/inbox')])
       out({ ...overview, state, inbox })
       break
     }
@@ -294,6 +413,7 @@ async function main() {
         ticketId: positional[0],
         state: positional[1],
         summary: freeText(),
+        evidence: proof,
         progress: has('--progress') ? Number(opt('--progress')) : undefined,
         question: opt('--question'),
       })
@@ -357,7 +477,7 @@ async function main() {
       break
     }
     case 'exit': {
-      const r = await api('/agent/exit', { note: freeText() })
+      const r = await api('/agent/exit', { confirm: has('--confirm-exit'), note: freeText() })
       out(r.json)
       break
     }

@@ -65,11 +65,34 @@ function settings(config, owner) {
   <div class="card" id="judgeKey" hidden><p>密钥仅显示一次，请在评测机保存为 JUDGE_TOKEN，勿提供给参评程序。</p><pre id="key"></pre><button type="button" id="savedKey">已保存密钥，隐藏</button></div>`
 }
 
+function scoreCards(scores, stamp) {
+  const fmt = (v) => Number(v).toFixed(2)
+  const ref = (r) =>
+    r
+      ? `<span title="${e(r.revision)}">${fmt(r.mean)} 秒/枚 · <code>${e(r.revision.slice(0, 9))}</code></span>`
+      : '暂无全清版本'
+  return `<section class="card"><h2>十局成绩对比</h2><p class="sub">仅比较当前规则下十局全清的版本。数值越小越快，是否通过按每局判定。</p><div class="rv-fields">${[
+    3, 4,
+  ]
+    .map((n) => {
+      const list = scores.filter((r) => Number(r.question) === n)
+      const [r, prev] = list
+      let delta = '暂无可比的上一版'
+      if (r?.complete === 10 && prev?.complete === 10) {
+        const improvement = prev.mean - r.mean
+        delta = `<b class="${improvement < 0 ? 'tw-loss' : 'tw-gain'}">${improvement === 0 ? '与上一版持平' : (improvement < 0 ? '比上一版慢 ' : '比上一版快 ') + fmt(Math.abs(improvement)) + ' 秒/枚'}</b>`
+      }
+      return `<div class="rv-rule rv-score"><b>第${n === 3 ? '三' : '四'}问 · ${r ? stamp(r.finished_at) : '等待测试'}</b>
+ ${r ? `<span>最近完成　${r.complete === 10 ? ref(r) : '未全清，不计算提速'}</span><span>达标 ${r.passed}/10 局 · ${delta}</span>` : ''}
+ <span>24 小时最佳　${ref(list.find((r) => r.today))}</span><span>历史最佳　${ref(list.find((r) => r.best))}</span></div>`
+    })
+    .join('')}</div></section>`
+}
 export async function reviewPane({ project, call, data, params, stamp }, poll = false) {
   const pane = $('judgePane')
   if (!pane || (poll && pane.dataset.saving)) return
   const run = ++sequence
-  const { config, jobs } = await call('judge')
+  const { config, jobs, scores = [] } = await call('judge')
   if (run !== sequence || !pane.isConnected) return
   const auto = config?.mode === 'flatbread'
   const presence = config?.last_seen ? '评测端最近连接 ' + stamp(config.last_seen) : '评测端尚未连接，任务将排队。'
@@ -78,6 +101,7 @@ export async function reviewPane({ project, call, data, params, stamp }, poll = 
   const latest = current[0]
   const prior = jobs.filter((j) => j !== latest)
   const results =
+    (auto ? scoreCards(scores, stamp) : '') +
     (latest
       ? runView(latest, config, project, stamp, true)
       : config

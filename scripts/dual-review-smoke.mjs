@@ -37,7 +37,33 @@ const t = await agent('Atlas', 'ticket-create', {
 })
 await agent('F', 'ack', { assignmentId: t.assignmentId })
 const ticketId = t.ticketId
-const ready = (fail) => agent('F', 'report', { ticketId, state: 'ready', summary: '已验证' }, fail)
+const ready = (fail) =>
+  agent(
+    'F',
+    'report',
+    {
+      ticketId,
+      state: 'ready',
+      summary: '已验证',
+      evidence: { method: '对比基线', test: '十局', evidence: 'results', next: '等待总工复核' },
+    },
+    fail,
+  )
+const { ticketId: root } = await agent('Atlas', 'ticket-create', {
+  kind: 'goal',
+  title: '总目标',
+  scope: '两题',
+  requestId: randomUUID(),
+})
+const { ticketId: stage } = await agent('Atlas', 'ticket-create', {
+  kind: 'milestone',
+  parentId: root,
+  title: '第一阶段',
+  scope: '十局',
+  target: 300,
+  question: 4,
+  requestId: randomUUID(),
+})
 const prior = {}
 for (const fail of [true, false]) {
   const revision = randomBytes(20).toString('hex')
@@ -64,6 +90,24 @@ for (const fail of [true, false]) {
       await agent('Atlas', 'deliver', { id }, true)
     }
   }
+  const scores = (await web('judge')).scores
+  const current = scores.find((s) => s.question === 4 && s.recent === 1)
+  assert(current && current.passed === (fail ? 9 : 10) && current.complete === 10)
+  const gate = {
+    ticketId: stage,
+    submit: true,
+    summary: '阶段达标',
+    evidence: {
+      method: '局部优化',
+      test: '固定十局',
+      evidence: '审查记录',
+      next: '进入下一阶段',
+      run: id,
+      revision,
+    },
+  }
+  await agent('Atlas', 'goal-report', { ...gate, evidence: { ...gate.evidence, revision: '0'.repeat(40) } }, true)
+  await agent('Atlas', 'goal-report', gate, fail)
   await ready(fail)
   await agent('Atlas', 'deliver', { id }, fail)
 }

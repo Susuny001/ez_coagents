@@ -1,3 +1,4 @@
+import { scoreSummary } from '../engine/work.js'
 import { randomBytes } from 'node:crypto'
 import type { Resolve } from './collab.js'
 import type { App } from './http.js'
@@ -31,7 +32,12 @@ export function registerJudge(app: App, db: Db, resolve: Resolve, base: string) 
       ORDER BY created_at DESC LIMIT 30`,
       [a.projectId, ctx.query.get('id')],
     )
-    ctx.json({ ok: true, config: config ?? null, jobs: runs.map((r) => ({ ...r, status: aggregate(r.checks) })) })
+    ctx.json({
+      ok: true,
+      scores: config?.mode === 'flatbread' ? await scoreSummary(db, a.projectId) : [],
+      config: config ?? null,
+      jobs: runs.map((r) => ({ ...r, status: aggregate(r.checks) })),
+    })
   })
   app.post(base + '/judge', async (ctx) => {
     const a = await resolve(ctx)

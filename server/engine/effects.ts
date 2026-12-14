@@ -10,7 +10,10 @@ import { nowIso } from '../util.js'
 export class Effects {
   private chain: Promise<number> = Promise.resolve(0)
 
-  constructor(private db: Db, private engine: Engine) {}
+  constructor(
+    private db: Db,
+    private engine: Engine,
+  ) {}
 
   /** 处理到期副作用；串行化：并发调用依序各跑一轮，返回各自处理的行数。 */
   async processDue(limit = 50): Promise<number> {
@@ -47,7 +50,10 @@ export class Effects {
     return done
   }
 
-  private async run(tx: Tx, row: {id:number; project_id:string; kind:string; payload:Record<string, unknown>}): Promise<boolean> {
+  private async run(
+    tx: Tx,
+    row: { id: number; project_id: string; kind: string; payload: Record<string, unknown> },
+  ): Promise<boolean> {
     const pid = row.project_id
     const p = row.payload
     const send = async (agentId: string, kind: string, payload: unknown) => {
@@ -70,8 +76,19 @@ export class Effects {
           await tx.query(`UPDATE agent_messages SET read_at=now() WHERE agent_id=$1 AND kind='assignment'
             AND payload->>'assignmentId'=$2 AND read_at IS NULL`, [a.agentId, a.id])
           await send(a.agentId, 'assignment', {
-            ticketId, assignmentId:a.id, title:t.title, member:a.member, scope:t.mandate.scope, channels:t.channels,
-            originText:t.inputs[0]?.text ?? t.title, brief:'请先 ack 认领，用 ticket 读取完整上下文，再执行并上报。', at:nowIso(),
+            ticketId,
+            router: t.mandate.router,
+            parentId: t.mandate.parentId,
+            strict: t.mandate.strict,
+            assignmentId: a.id,
+            title: t.title,
+            member: a.member,
+            scope: t.mandate.scope,
+            channels: t.channels,
+            originText: t.inputs[0]?.text ?? t.title,
+            brief:
+              '仅你是执行者，先 ack 再 ticket。ready 要给做法、测试、证据、下一步，由总工或人类验收。评测和交付是不同操作。',
+            at: nowIso(),
           })
           a.launches++
           await tx.query('UPDATE tickets SET assignments=$1, updated_at=now() WHERE id=$2', [JSON.stringify(t.assignments), ticketId])
@@ -85,7 +102,18 @@ export class Effects {
         return true
       case 'relay':
       case 'notice': {
-        let target=p.router
+        let target = p.router
+        if (p.report) {
+          const r = p.report as { ticketId: string; reportAt: string }
+          const active = (
+            await tx.query(
+              "SELECT mandate->>'router' AS router FROM tickets WHERE id=$1 AND project_id=$2 AND ended IS NULL AND latest_report->>'at'=$3",
+              [r.ticketId, pid, r.reportAt],
+            )
+          ).rows[0]
+          if (!active && r.reportAt) return true
+          target = active?.router ?? target
+        }
         if (p.evalId) {
           const active = (await tx.query("SELECT meta->>'router' AS router FROM threads WHERE project_id=$1 AND key=$2 AND state->'evaluating'->>'id'=$3 FOR UPDATE", [pid,p.thread,p.evalId])).rows[0]
           if (!active) return true
@@ -111,7 +139,8 @@ export class Effects {
       case 'reply':
         await tx.query("UPDATE outbox SET status='sent', sent_at=now() WHERE id=$1 AND status='pending'", [p.outboxId])
         return true
-      default: throw new Error('未知副作用类型')
+      default:
+        throw new Error('未知副作用类型')
     }
   }
 }

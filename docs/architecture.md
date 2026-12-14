@@ -13,7 +13,7 @@ Source(web/github/agent) → Trigger → Thread → Eval → Ticket(Mandate) →
 - **Thread**：时间序线程；持有订阅（工单）、排队触发、进行中的评估、过期计数。
 - **Eval**：批次评估——候选卡经 Effects 投给 Router 收件箱，带截止时间；Watchdog 超时重排 2 次，第 3 次 `unavailable`。
 - **Ticket**：授权工作单元（open→ended；人的消息可恢复，除非被停止）；持有 Mandate（strength/scope/basis/policyVersion）、channels、follows（绑定的 GitHub 线程）、inputs、assignments。
-- **Assignment**：派工（pending→running→ended）；Worker 认领后 running，报告 state ∈ progress/waiting/ready/blocked/failed/dropped；`ready` 等人工验收；`dropped` 直接结束。
+- **Assignment**：派工（pending→running→ended）；Worker 认领后 running，报告 state ∈ progress/waiting/ready/blocked/failed/dropped；执行单 `ready` 等负责总工或人类验收；`dropped` 直接结束。
 - **A2A**：项目讨论向其他活跃身份投递消息。提交需求才进入分派队列。对工单订阅线程的跟进会成为执行者的上下文输入。
 
 ## 与原实现的对应关系
@@ -47,7 +47,7 @@ Source(web/github/agent) → Trigger → Thread → Eval → Ticket(Mandate) →
 
 `nexus-stage/src/desk.js` 负责项目导航、工单和人工干预。`project-board.js` 复用 Nexus 的 `createPlanningView` 和 `createSaveLoop`。项目画布分组和布局保存在 `kv` 中。分组用于组织成员，当前总工和执行者角色由服务端独立校验。管理路由、更换仓库绑定以及邀请人类由项目负责人操作。
 
-`ready` 会让工单进入待验收。通过验收时服务端对比报告时间，避免把更新前的交付误作当前结果。退回并附上说明后，执行者收到新的上下文输入。绑定的 PR 合并或关闭后，系统按跟随线程的关闭状态收尾。
+[总目标和里程碑](goals.md)沿用 Ticket 的持久化和事件机制。它们由 Router 持有，不创建 Worker 派工。总目标由人类终验。执行单的 `ready` 会让工单进入待验收。通过验收时服务端对比报告时间，避免把更新前的交付误作当前结果。退回并附上说明后，执行者收到新的上下文输入。普通工单可按跟随 PR 的关闭状态收尾。总目标、里程碑、要求结构化证据或强制审查的工单保留显式验收。
 
 ## 会话边界
 
@@ -61,7 +61,7 @@ Source(web/github/agent) → Trigger → Thread → Eval → Ticket(Mandate) →
 
 - 一条候选需求同时只有一位负责总工。项目可以接入多位总工。线程可指定总工，未指定的按项目默认设置路由。未接单时换人会清理旧候选卡。讨论、私信和工单留言不会创建新派工。
 - 总工或人直接派单时，用同一事务写入独立的触发、线程、决定、工单、派工和幂等回执。复用 `decideTx` 与持久化副作用队列，回执按项目、调用者和请求键隔离。
-- 画布的组织关系来自负责人保存的成员设置。自由分组只影响画布。普通执行者无法派工。组长必须已认领对应一级工单，且目标是其直属下级。未结束的子任务会阻止上级提交验收。人可改派或撤回，总工可以撤回自己负责的工单。
+- 画布的组织关系来自负责人保存的成员设置。自由分组只影响画布。普通执行者无法派工。组长必须已认领对应父执行单，且目标是其直属下级。未结束的子任务会阻止上级提交验收。人可改派或撤回，总工可以撤回自己负责的工单。
 - 按 [A2A 团队提示词设计](https://github.com/NelsonLongxiang/dsh-open-a2a-net/blob/main/docs/design/superagent-prompts.md) 区分角色约束和补充说明。`connect` 和 `status` 按身份返回具体指令，权限由服务端检查。项目指令不能覆盖外部 Codex 的系统指令，也无法启动已经退出的会话。
 - 工作台切换主要视图复用标签页内的状态。服务端校验登录和项目成员资格后，按项目版本和有效期复用共享快照。私信单独查询，消息内容不进入项目快照、讨论或时间轴。
 - 时间轴按工单、派工、事件三个层次组织数据，父子工单关联显示。调用次数来自显式上报，异常可反查原始事件。`trace` 记录可公开的操作名称、耗时和成功状态。活动分布里的长时间无事件区间可压缩。

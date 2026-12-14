@@ -1,3 +1,5 @@
+import type { Evidence } from '../engine/types.js'
+import { scoreSummary } from '../engine/work.js'
 import {registerCollab,instructions} from './collab.js'
 /**
  * /api/v1/*：AI 成员（Codex Cloud 会话）的公网接入面。
@@ -26,6 +28,16 @@ async function authenticate(db: Db, ctx: Ctx): Promise<AgentCtx | null> {
   const token = header.slice(7).trim()
   if (!/^sat_[A-Za-z0-9_-]{32}$/.test(token)) return null
   const digest = await promisify(scrypt)(token, 'superteam-agent-token', 32) as Buffer
+  if (ctx.path === '/api/v1/agent/doctor') {
+    const [a] = await db.query(
+      `SELECT a.id,a.project_id,a.name,a.role FROM agents a JOIN members m ON m.id=a.member_id
+       WHERE a.status='active' AND NOT m.suspended AND a.token_hash=$1`,
+      [digest.toString('hex')],
+    )
+    return a
+      ? { projectId: String(a.project_id), agentId: String(a.id), name: String(a.name), role: String(a.role) }
+      : null
+  }
   const [row] = await db.query(`WITH identity AS (
      SELECT a.id,a.project_id,a.name,a.role FROM agents a JOIN members m ON m.id=a.member_id
      WHERE a.status='active' AND NOT m.suspended AND a.token_hash=$1
@@ -80,12 +92,31 @@ export function registerAgentApi(app: App, deps: AgentApiDeps): void {
     ctx.json(ok?{ok:true}:{error:'仅当前工单的总工或已认领执行者可上报'},ok?200:403)
   })
 
+  app.get('/api/v1/agent/doctor', async (ctx) => {
+    const a = await guard(ctx)
+    if(!a)return
+    const [row] = await db.query(
+      'SELECT last_seen_at,session_started_at,session_ended_at FROM agents WHERE id=$1',
+      [a.agentId],
+    )
+    ctx.json({
+      ok: true,
+      agent: a.name,
+      role: a.role,
+      ...row,
+      serverTime: nowIso(),
+      next: '认证正常，用 connect 恢复会话，处理完消息后用 listen 值守',
+    })
+  })
+
   /** 心跳 + 会话生命周期上报。 */
-  app.post('/api/v1/agent/heartbeat', async ctx => {
+  app.post('/api/v1/agent/heartbeat', async (ctx) => {
     const a = await guard(ctx)
     if (a == null) return
     const b = readBody<{ session?: 'started' | 'ended' | 'alive' }>(ctx)
     const session = String(b.session ?? 'alive')
+    if (a.role === 'router' && session === 'ended')
+      return ctx.json({ error: '总工结束会话请使用 exit --confirm-exit 并附交接说明' }, 400)
     if (session === 'started') {
       await db.query(`UPDATE agents SET session_started_at = now(), session_ended_at = null WHERE id = $1`, [a.agentId])
       await engine.recordEvent(a.projectId, 'agent.session.started', { agent: a.name })
@@ -98,7 +129,7 @@ export function registerAgentApi(app: App, deps: AgentApiDeps): void {
   })
 
   /** 概览：成员身份、项目规则、历史上下文。 */
-  app.get('/api/v1/agent/overview', async ctx => {
+  app.get('/api/v1/agent/overview', async (ctx) => {
     const a = await guard(ctx)
     if (a == null) return
     const [proj, members, tickets, hooks] = await Promise.all([
@@ -110,20 +141,107 @@ export function registerAgentApi(app: App, deps: AgentApiDeps): void {
     const settings = ((proj[0] as Record<string, unknown>).settings ?? {}) as Record<string, unknown>
     ctx.json({
       ok: true,
-      project: { repo: hooks[0]?.repo ?? null, name: String((proj[0] as Record<string, unknown>).name), description: String((proj[0] as Record<string, unknown>).description ?? '') },
+      project: {
+        repo: hooks[0]?.repo ?? null,
+        name: String((proj[0] as Record<string, unknown>).name),
+        description: String((proj[0] as Record<string, unknown>).description ?? ''),
+      },
       you: { name: a.name, role: a.role },
-      instructions:instructions(a.role,members.find(m=>m.display_name===a.name)?.profile as Record<string,unknown>,settings),
-      commands:['inbox','ticket','watch','messages','comments','results',
-        ...(a.role==='observer'?[]:['dm','reply','comment','review','trace']),
-        ...(a.role==='router'?['ticket-create','decide','recall','deliver']:a.role==='worker'?['ack','report',
-          ...(members.some(m=>m.role==='worker'&&(m.profile as {manager?:string})?.manager===a.name)?['ticket-create --parent']:[])]:[])],
-      members: (members as Array<Record<string, unknown>>).map(m => ({ kind: String(m.kind), role: String(m.role), name: String(m.display_name),manager:(m.profile as any)?.manager,title:(m.profile as any)?.title })),
+      instructions: instructions(
+        a.role,
+        members.find((m) => m.display_name === a.name)?.profile as Record<string, unknown>,
+        settings,
+      ),
+      handoff:
+        a.role === 'router'
+          ? {
+              active: tickets
+                .filter((t) => !t.ended && t.mandate.router === a.name)
+                .map((t) => ({
+                  id: t.id,
+                  title: t.title,
+                  scope: t.mandate.scope,
+                  lastInput: t.inputs.at(-1)?.text,
+                  action:
+                    t.mandate.kind && t.latest_report?.state === 'ready'
+                      ? '等待人类验收'
+                      : t.mandate.kind
+                        ? '由你负责，汇总并交付'
+                        : t.latest_report?.state === 'ready'
+                          ? '验收或退回'
+                          : '跟进执行',
+                })),
+              scores: await scoreSummary(db, a.projectId),
+              pending: await db.query(
+                `SELECT key,label,meta->>'router' AS router FROM threads WHERE project_id=$1 AND (state->'evaluating'->>'id' IS NOT NULL OR jsonb_array_length(state->'queued')>0) AND (meta->>'router' IS NULL OR meta->>'router'=$2)`,
+                [a.projectId, a.name],
+              ),
+            }
+          : undefined,
+      commands: [
+        'inbox',
+        'ticket',
+        'watch',
+        'messages',
+        'comments',
+        'results',
+        ...(a.role === 'observer' ? [] : ['dm', 'reply', 'comment', 'review', 'trace']),
+        ...(a.role === 'router'
+          ? [
+              'goal-create',
+              'goal-report',
+              'ticket-create',
+              'decide',
+              'recall',
+              'deliver',
+              'approve',
+              'return',
+              'edit',
+              'move',
+              'listen',
+            ]
+          : a.role === 'worker'
+            ? [
+                'ack',
+                'report',
+                ...(members.some(
+                  (m) => m.role === 'worker' && (m.profile as { manager?: string })?.manager === a.name,
+                )
+                  ? ['ticket-create --parent']
+                  : []),
+              ]
+            : []),
+      ],
+      members: (members as Array<Record<string, unknown>>).map((m) => ({
+        kind: String(m.kind),
+        role: String(m.role),
+        name: String(m.display_name),
+        manager: (m.profile as any)?.manager,
+        title: (m.profile as any)?.title,
+      })),
       settings: { acceptMode: String(settings.acceptMode ?? 'manual'), paused: settings.paused === true },
-      tickets: tickets.map(t => ({
-        id:t.id, title:t.title, ended:t.ended, router:t.mandate.router,parentId:t.mandate.parentId,assignment:t.assignments.at(-1),report:t.latest_report, mine: t.assignments.some(x => x.agentId === a.agentId),
+      tickets: tickets.map((t) => ({
+        id: t.id,
+        title: t.title,
+        ended: t.ended,
+        router: t.mandate.router,
+        parentId: t.mandate.parentId,
+        kind: t.mandate.kind || 'work',
+        step: t.mandate.step,
+        target: t.mandate.target,
+        question: t.mandate.question,
+        strict: t.mandate.strict,
+        judge: t.mandate.judge,
+        assignment: t.mandate.kind ? null : t.assignments.at(-1),
+        report: t.latest_report,
+        mine:
+          a.role === 'router'
+            ? t.mandate.router === a.name
+            : !t.mandate.kind && t.assignments.some((x) => x.agentId === a.agentId && x.state !== 'ended'),
         stage: engine.stageOf(t),
       })),
-      discipline: '报告用结构化字段；卡住用 blocked+question；完成用 ready 等待人工验收。',
+      discipline:
+        '报告用结构化字段；卡住用 blocked+question；执行者交付用 ready，负责总工或人类可审。总目标由总工 goal-report --submit 交人类验收。',
     })
   })
 
@@ -186,17 +304,31 @@ export function registerAgentApi(app: App, deps: AgentApiDeps): void {
   })
 
   /** 上报报告。 */
-  app.post('/api/v1/agent/report', async ctx => {
+  app.post('/api/v1/agent/report', async (ctx) => {
     const a = await guard(ctx)
     if (a == null) return
-    const b = readBody<{ ticketId?: string; state?: string; summary?: string; question?: string; progress?:number }>(ctx)
+    const b = readBody<{
+      ticketId?: string
+      state?: string
+      summary?: string
+      question?: string
+      progress?: number
+      evidence?: Evidence
+    }>(ctx)
     const state = String(b.state ?? '')
     if (!['progress', 'waiting', 'ready', 'blocked', 'failed', 'dropped'].includes(state)) {
       return ctx.json({ ok: false, error: 'state 必须是 progress|waiting|ready|blocked|failed|dropped' }, 400)
     }
-    const r = await engine.report(a.projectId, a.agentId, String(b.ticketId ?? ''),
+    const r = await engine.report(
+      a.projectId,
+      a.agentId,
+      String(b.ticketId ?? ''),
       state as 'progress' | 'waiting' | 'ready' | 'blocked' | 'failed' | 'dropped',
-      String(b.summary ?? ''), b.question == null ? undefined : String(b.question),b.progress)
+      String(b.summary ?? ''),
+      b.question == null ? undefined : String(b.question),
+      b.progress,
+      b.evidence,
+    )
     await effects.processDue()
     ctx.json(r)
   })
@@ -215,26 +347,61 @@ export function registerAgentApi(app: App, deps: AgentApiDeps): void {
   })
 
   /** Router 决定（仅 router 角色可用）。 */
-  app.post('/api/v1/agent/decide', async ctx => {
+  app.post('/api/v1/agent/decide', async (ctx) => {
     const a = await guard(ctx)
     if (a == null) return
     if (a.role !== 'router') return ctx.json({ ok: false, error: 'decide 只属于 Router（总工）' }, 403)
     const b = readBody<{ triggerIds?: string[]; triggerId?: string; kind?: string; member?: string; scope?: string; title?: string; judge?:boolean; reason?: string }>(ctx)
     const triggerIds = Array.isArray(b.triggerIds) ? b.triggerIds.map(String) : (b.triggerId != null ? [String(b.triggerId)] : [])
-    const kind = String(b.kind ?? 'accept')
+    const kind = b.kind === 'goal' ? 'accept' : String(b.kind ?? 'accept')
     if (!['accept', 'stop', 'ignore', 'unavailable'].includes(kind)) {
-      return ctx.json({ ok: false, error: 'kind 必须是 accept|stop|ignore|unavailable' }, 400)
+      return ctx.json({ ok: false, error: 'kind 必须是 goal|accept|stop|ignore|unavailable' }, 400)
     }
     const r = await engine.decide(a.projectId, `router:${a.name}`, {
-      triggerIds, kind: kind as 'accept' | 'stop' | 'ignore' | 'unavailable',
+      triggerIds,
+      kind: kind as 'accept' | 'stop' | 'ignore' | 'unavailable',
       member: b.member == null ? undefined : String(b.member),
       scope: b.scope == null ? undefined : String(b.scope),
       title: b.title == null ? undefined : String(b.title),
-      judge:b.judge===true,
+      judge: b.judge === true,
+      goal: b.kind === 'goal',
       reason: b.reason == null ? undefined : String(b.reason),
     })
     if (r.ok) await engine.evaluateDue(a.projectId)
     await effects.processDue()
+    ctx.json(r)
+  })
+
+  app.post('/api/v1/agent/goal-report', async (ctx) => {
+    const a = await guard(ctx)
+    if(!a)return
+    const b = readBody<{ ticketId: string; submit?: boolean; summary: string; evidence?: Evidence }>(ctx)
+    ctx.json(
+      await engine.reportGoal(
+        a.projectId,
+        b.ticketId,
+        { ...a, id: a.agentId },
+        b.submit === true,
+        String(b.summary ?? ''),
+        b.evidence,
+      ),
+    )
+  })
+  app.post('/api/v1/agent/assess', async (ctx) => {
+    const a = await guard(ctx)
+    if(!a)return
+    const b = readBody<{ ticketId: string; reportAt: string; action: string; reason: string }>(ctx)
+    if (
+      a.role !== 'router' ||
+      !b.reportAt ||
+      !['approve', 'return'].includes(b.action) ||
+      !String(b.reason ?? '').trim()
+    )
+      return ctx.json({ error: '由总工注明依据和报告时间，办理验收或退回' }, 403)
+    const r =
+      b.action === 'approve'
+        ? await engine.approve(a.projectId, b.ticketId, a.name, b.reportAt, a.name, String(b.reason))
+        : await engine.personAnswer(a.projectId, b.ticketId, String(b.reason), a.name, b.reportAt)
     ctx.json(r)
   })
 
@@ -282,10 +449,15 @@ export function registerAgentApi(app: App, deps: AgentApiDeps): void {
   })
 
   /** 退出：保存状态并标记会话结束。 */
-  app.post('/api/v1/agent/exit', async ctx => {
+  app.post('/api/v1/agent/exit', async (ctx) => {
     const a = await guard(ctx)
     if (a == null) return
-    const b = readBody<{ note?: string }>(ctx)
+    const b = readBody<{ note?: string; confirm?: boolean }>(ctx)
+    if (a.role === 'router' && (b.confirm !== true || !String(b.note ?? '').trim()))
+      return ctx.json(
+        { error: '总工值守中。巡检完请继续 listen。确认允许交班时用 exit --confirm-exit -- 公开交接摘要' },
+        409,
+      )
     await db.query(`UPDATE agents SET session_ended_at = now() WHERE id = $1`, [a.agentId])
     await db.query(`INSERT INTO agent_messages (project_id, agent_id, kind, payload) VALUES ($1,$2,'notice',$3)`,
       [a.projectId, a.agentId, JSON.stringify({ kind: 'exit', note: String(b.note ?? ''), at: nowIso() })])

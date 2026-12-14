@@ -20,6 +20,12 @@ const duration = (ms) => {
   return Math.floor(s / 3600) + '时' + Math.floor((s % 3600) / 60) + '分'
 }
 const kinds = {
+  'ticket.edit': '修改范围',
+  'ticket.move': '移动工单',
+  'ticket.handover': '交接总工',
+  'ticket.convert': '转换目标',
+  'ticket.restore': '恢复记录',
+  'ticket.trash': '删除工单',
   'ticket.created': '创建派工',
   'assignment.started': '认领',
   'ticket.reassigned': '改派',
@@ -294,7 +300,7 @@ export function mountTimeline(host, options) {
     function renderTask(task, depth) {
       const { t, items } = task
       const open = !collapsed.has(t.id)
-      const latest = t.assignments.at(-1)
+      const latest = t.kind ? null : t.assignments.at(-1)
       const linked = [t.router, latest?.member].filter(Boolean).join(' → ')
       task.name = t.title
       task.summary = t.latestReport?.summary || t.mandate.scope
@@ -336,9 +342,11 @@ export function mountTimeline(host, options) {
           : task.start
         const until = Date.parse(a.endedAt || '') || task.end
         const events = items.filter((i) =>
-          i.evt.payload.assignmentId
-            ? i.evt.payload.assignmentId === a.id
-            : (!index || i.end >= begin) && (index === t.assignments.length - 1 || i.end < until),
+          t.kind && !i.evt.payload.assignmentId
+            ? false
+            : i.evt.payload.assignmentId
+              ? i.evt.payload.assignmentId === a.id
+              : (!index || i.end >= begin) && (index === t.assignments.length - 1 || i.end < until),
         )
         const round = {
           id: a.id,
@@ -375,6 +383,11 @@ export function mountTimeline(host, options) {
             )
             .join('')
       }
+      if (t.kind)
+        for (const i of items.filter((i) => !t.assignments.length || !i.evt.payload.assignmentId)) {
+          rows.set(i.id, i)
+          turns += row(i, depth + 1, false, false, drawBar(i, i.tone === 'danger' ? 'diamond' : i.tone), i.summary)
+        }
       const sub = task.children
         .sort((a, b) => a.start - b.start)
         .map((c) => renderTask(c, depth + 1))
@@ -430,7 +443,7 @@ export function mountTimeline(host, options) {
     Object.assign(view, { selected, pinned, section })
     for (const el of host.querySelectorAll('[data-row]')) el.classList.toggle('picked', el.dataset.row === id)
     const info = [
-      `<h3>${esc(item.name)}</h3><p>${esc(item.summary)}</p><small>${esc(evt?.payload.actor || item.assignment?.member || t.assignments.at(-1)?.member)} · ${date(item.start)} · ${duration(item.end - item.start)}</small>`,
+      `<h3>${esc(item.name)}</h3><p>${esc(item.summary)}</p><small>${esc(evt?.payload.actor || item.assignment?.member || (t.kind ? t.router : t.assignments.at(-1)?.member))} · ${date(item.start)} · ${duration(item.end - item.start)}</small>`,
       `<p>${esc(item.summary)}</p><h3>授权范围</h3><p>${esc(t.mandate.scope)}</p>`,
       `<p>起点　${date(item.start)} · ${clock(item.start)}</p><p>终点　${date(item.end)} · ${clock(item.end)}</p><p>跨度　${duration(item.end - item.start)}</p>`,
       `<p>总工　${esc(t.router || '未指定')}</p><p>执行者　${esc(t.assignments.map((a) => a.member).join(' → '))}</p>
@@ -442,7 +455,7 @@ export function mountTimeline(host, options) {
     drawer.innerHTML = `<header><b>${esc(t.title)}</b><button data-mode="pin">${pinned ? '解除固定' : '固定'}</button><button data-mode="close" aria-label="关闭详情">×</button></header>
     <div class="tl-tabs">${panes.map((p, i) => `<button data-section="${i}" aria-pressed="${section === i}">${p}</button>`).join('')}</div>
     <div class="tl-content">${info[section]}${section === 0 ? `<p>${esc(breakdown(item.events || item.items || []))}</p>` : ''}</div>
-    <footer><a href="${esc(options.ticket(t))}">打开工单 ↗</a><a href="${esc(options.contact(t.assignments.at(-1)?.member))}">私聊执行者</a></footer>`
+    <footer><a href="${esc(options.ticket(t))}">打开工单 ↗</a><a href="${esc(options.contact(t.kind ? t.router : t.assignments.at(-1)?.member))}">私聊${t.kind ? '总工' : '执行者'}</a></footer>`
   }
   host.onclick = (ev) => {
     const button = ev.target.closest('button')

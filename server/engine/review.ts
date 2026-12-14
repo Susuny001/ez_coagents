@@ -47,7 +47,7 @@ export async function submitReview(
       const ticket = await tx.query(
         `SELECT id FROM tickets WHERE project_id=$1 AND id=$2 AND ended IS NULL
       AND ($3='human' OR ($3='router' AND (mandate->>'router' IS NULL OR mandate->>'router'=$4))
-      OR ($3='worker' AND assignments->-1->>'member'=$4)) FOR UPDATE`,
+      OR ($3='worker' AND NOT (mandate ? 'kind') AND assignments->-1->>'state' IN ('pending','running') AND assignments->-1->>'member'=$4)) FOR UPDATE`,
         [pid, ticketId, source, author],
       )
       if (!ticket.rowCount) return { ok: false, error: '只能关联本项目内自己负责的未结束工单' }
@@ -136,7 +136,7 @@ export async function notifyReview(
     `INSERT INTO agent_messages(project_id,agent_id,kind,payload)
    SELECT a.project_id,a.id,'notice',$2 FROM agents a WHERE a.project_id=$1 AND a.status='active'
    AND (a.role='router' OR EXISTS(SELECT 1 FROM review_links l JOIN tickets t ON l.ticket_id=t.id
-      WHERE l.run_id=$3 AND a.name=t.assignments->-1->>'member'))`,
+      WHERE l.run_id=$3 AND NOT (t.mandate ? 'kind') AND t.assignments->-1->>'state'<>'ended' AND a.name=t.assignments->-1->>'member'))`,
     [pid, JSON.stringify(payload), runId],
   )
   await tx.query('UPDATE projects SET version=version+1 WHERE id=$1', [pid])

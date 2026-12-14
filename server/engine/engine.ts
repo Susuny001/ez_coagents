@@ -1,3 +1,13 @@
+import {
+  lockTree,
+  stageBlock,
+  stageLike,
+  verifyRun,
+  validateEvidence,
+  type Operator,
+  type TaskChange,
+} from './work.js'
+import type { Evidence, WorkKind } from './types.js'
 /**
  * Engine：领域唯一写入者（上游 src/core/engine.ts 的 Serverless 适配）。
  * 命令在一个事务内改变聚合；副作用通过 Effects 队列在提交后执行。
@@ -23,10 +33,11 @@ export interface Incoming {
 }
 
 export interface DecisionInput {
+  goal?: boolean
   judge?: boolean
   triggerIds: string[]
   kind: 'accept' | 'stop' | 'ignore' | 'unavailable'
-  member?: string                  // 接单时指派的 worker 成员名
+  member?: string // 接单时指派的 worker 成员名
   scope?: string
   title?: string
   reason?: string
@@ -37,7 +48,11 @@ export interface EngineEvents {
 }
 
 export class Engine {
-  constructor(private db: Db, private cfg: Config, private events: EngineEvents) {}
+  constructor(
+    private db: Db,
+    private cfg: Config,
+    private events: EngineEvents,
+  ) {}
 
   private async bump(tx: Tx, projectId: string): Promise<void> {
     await tx.query('UPDATE projects SET version = version + 1 WHERE id = $1', [projectId])
@@ -46,22 +61,23 @@ export class Engine {
   /** Source → Trigger：幂等入库、订阅扇出、进入评估队列。 */
   async receive(projectId: string, inc: Incoming): Promise<'stored' | 'duplicate' | 'filtered'> {
     const id = mkTriggerId(projectId, inc.source, inc.ext)
-    return this.db.tx(async tx => {
-      await tx.query('SELECT pg_advisory_xact_lock(hashtext($1))', [projectId + ':' + inc.thread])
-      const exists = await tx.query('SELECT id FROM triggers WHERE id = $1', [id])
-      if (exists.rowCount != null && exists.rowCount > 0) return 'duplicate'
-      await tx.query(
+    return this.db
+      .tx(async (tx) => {
+        await tx.query('SELECT pg_advisory_xact_lock(hashtext($1))', [projectId + ':' + inc.thread])
+        const exists = await tx.query('SELECT id FROM triggers WHERE id = $1', [id])
+        if (exists.rowCount != null && exists.rowCount > 0) return 'duplicate'
+        await tx.query(
         `INSERT INTO triggers (id, project_id, source, ext_id, actor_id, actor_kind, person, thread_key, text, meta)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
         [id, projectId, inc.source, inc.ext, inc.actorId, inc.actorKind, inc.person, inc.thread, inc.text, JSON.stringify(inc.meta ?? {})]
       )
-      await tx.query(
+        await tx.query(
         `INSERT INTO thread_links (trigger_id, project_id, thread_key, at, person) VALUES ($1,$2,$3,$4,$5)
          ON CONFLICT DO NOTHING`,
         [id, projectId, inc.thread, nowIso(), inc.person]
       )
-      const thread = await this.loadThread(tx, projectId, inc.thread)
-      if (thread === null) {
+        const thread = await this.loadThread(tx, projectId, inc.thread)
+        if (thread === null) {
         await tx.query(
           `INSERT INTO threads (project_id, key, ref_source, ref_id, label, last_at, state) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
           [projectId, inc.thread, inc.threadRef?.source ?? inc.source, inc.threadRef?.id ?? id, inc.threadLabel ?? '', nowIso(),
@@ -70,18 +86,28 @@ export class Engine {
       } else {
         await tx.query('UPDATE threads SET last_at = $1 WHERE project_id = $2 AND key = $3', [nowIso(), projectId, inc.thread])
       }
-      await tx.query('INSERT INTO events (project_id, kind, payload) VALUES ($1,$2,$3)',
+        await tx.query('INSERT INTO events (project_id, kind, payload) VALUES ($1,$2,$3)',
         [projectId, 'trigger.received', JSON.stringify({ triggerId: id, source: inc.source, actor: inc.actorId, person: inc.person, thread: inc.thread })])
-      // 订阅扇出：人的消息恢复已结束工单；其余作为上下文输入
-      const t = await this.loadThread(tx, projectId, inc.thread)
-      if (inc.router && thread === null) {
+        // 订阅扇出：人的消息恢复已结束工单；其余作为上下文输入
+        const t = await this.loadThread(tx, projectId, inc.thread)
+        if (inc.router && thread === null) {
         await tx.query("UPDATE threads SET meta=jsonb_build_object('router',$3::text) WHERE project_id=$1 AND key=$2",[projectId,inc.thread,inc.router])
       }
-      const subs = t?.state.subscriptions ?? []
-      if (subs.length > 0) {
-        const tickets = await this.loadTickets(tx, projectId, subs)
-        for (const tk of tickets) {
-          if (inc.person && tk.ended !== null && tk.ended.outcome !== 'stopped') {
+        const subs = t?.state.subscriptions ?? []
+        if (subs.length > 0) {
+          const tickets = await this.loadTickets(tx, projectId, subs)
+          for (const tk of tickets) {
+            if (tk.mandate.trashed) continue
+            if (tk.mandate.kind) {
+              if (inc.person && !tk.ended) {
+                tk.inputs.push({ id: shortId('in'), triggerId: id, text: inc.text, person: true })
+                tk.latest_report = null
+                await this.saveTicket(tx, tk)
+                await this.alert(tx, tk, '目标收到补充，请重新核对范围')
+              }
+              continue
+            }
+            if (inc.person && tk.ended !== null && tk.ended.outcome !== 'stopped') {
             await this.resumeTicket(tx, tk, id, inc.text, inc.thread)
           } else if (tk.ended === null) {
             const input = { id: shortId('in'), triggerId: id, text: inc.text, person: inc.person, deliveredAt: nowIso() }
@@ -96,22 +122,26 @@ export class Engine {
             await this.enqueueEffect(tx, projectId, 'delivery', `t:${tk.id}:${input.id}`,
               { ticketId: tk.id, inputId: input.id })
           }
+          }
         }
-      }
-      // 人且已到达工单 → 不再评估；否则进评估队列
-      // General discussion goes to peers' inboxes. It never grants a mandate.
-      if (inc.thread === 'web:general') {
+        // 人且已到达工单 → 不再评估；否则进评估队列
+        // General discussion goes to peers' inboxes. It never grants a mandate.
+        if (inc.thread === 'web:general') {
         await this.enqueueEffect(tx, projectId, 'broadcast', id, {
           triggerId: id, thread: inc.thread, actor: inc.actorId, text: inc.text, sender: inc.meta?.agentId,
         })
       }
-      const reachedTicket = inc.thread === 'web:general' || (inc.person && subs.length > 0)
-      if (!reachedTicket) {
+        const reachedTicket = inc.thread === 'web:general' || (inc.person && subs.length > 0)
+        if (!reachedTicket) {
         await this.queueForEval(tx, projectId, inc.thread, id)
       }
-      await this.bump(tx, projectId)
-      return 'stored'
-    }).then(async r => { if (r === 'stored') await this.events.afterWrite(projectId); return r })
+        await this.bump(tx, projectId)
+        return 'stored'
+      })
+      .then(async (r) => {
+        if (r === 'stored') await this.events.afterWrite(projectId);
+        return r
+      })
   }
 
   /** 评估到期线程：开评估并投递候选卡给 Router。 */
@@ -185,138 +215,271 @@ export class Engine {
     return outcome
   }
 
-  private async decideTx(tx:Tx,projectId:string,decidedBy:string,input:DecisionInput,
-    direct?:{creator:string;router?:string;parentId?:string;judge?:boolean}) {
-      const trigIds = input.triggerIds
-      const triggerRows = trigIds.length > 0
+  private async decideTx(
+    tx: Tx,
+    projectId: string,
+    decidedBy: string,
+    input: DecisionInput,
+    direct?: {
+      creator: string
+      router?: string
+      parentId?: string
+      judge?: boolean
+      kind?: WorkKind
+      step?: number
+      target?: number
+      question?: number
+      strict?: boolean
+    },
+  ) {
+    const trigIds = input.triggerIds
+    const triggerRows = trigIds.length > 0
         ? (await tx.query(`SELECT * FROM triggers WHERE project_id = $1 AND id = ANY($2)`, [projectId, trigIds])).rows as Array<Record<string, unknown>>
         : []
-      if (triggerRows.length === 0) return { ok: false as const, error: '没有这些触发（可能已被处理）' }
-      const threadKey = String(triggerRows[0].thread_key)
-      const th = await this.loadThread(tx, projectId, threadKey)
-      if (th == null) return { ok: false as const, error: '线程不存在' }
-      const eval_ = th.state.evaluating
-      if (!eval_ || !trigIds.every(id => eval_.triggerIds.includes(id))) {
+    if (triggerRows.length === 0) return { ok: false as const, error: '没有这些触发（可能已被处理）' }
+    const threadKey = String(triggerRows[0].thread_key)
+    const th = await this.loadThread(tx, projectId, threadKey)
+    if (th == null) return { ok: false as const, error: '线程不存在' }
+    const eval_ = th.state.evaluating
+    if (!eval_ || !trigIds.every(id => eval_.triggerIds.includes(id))) {
         return { ok: false as const, error: '该需求已处理或已失效，请刷新收件箱' }
       }
-      const router = (await tx.query(`SELECT a.name,p.settings->>'paused' AS paused
+    const router = (await tx.query(`SELECT a.name,p.settings->>'paused' AS paused
         FROM agents a JOIN projects p ON p.id=a.project_id
         WHERE a.project_id=$1 AND a.role='router' AND a.status='active'
           AND ($2::text IS NULL OR a.name=$2)
         ORDER BY (a.name = p.settings->>'router') DESC NULLS LAST, a.created_at LIMIT 1`, [projectId,th.meta.router??null])).rows[0]
-      if (router?.paused === 'true') return {ok:false as const, error:'项目已暂停接单'}
-      if (!direct && (!router || decidedBy !== 'router:' + router.name)) return {ok:false as const, error:'请由当前总工评估'}
-      const decidedTriggers = eval_.triggerIds
-      th.state.expired = 0
+    if (router?.paused === 'true') return {ok:false as const, error:'项目已暂停接单'}
+    if (!direct && (!router || decidedBy !== 'router:' + router.name)) return {ok:false as const, error:'请由当前总工评估'}
+    const decidedTriggers = eval_.triggerIds
+    th.state.expired=0
 
-      const dId = shortId('d')
-      let createdTicket: string | null = null
-      let assignmentId: string | undefined
+    const dId = shortId('d')
+    let createdTicket: string | null = null
+    let assignmentId: string | undefined
 
-      if (input.kind === 'accept') {
-        if(input.judge && !(await tx.query('SELECT 1 FROM review_profiles WHERE project_id=$1',[projectId])).rowCount)
+    if (input.kind === 'accept') {
+      if(input.judge && !(await tx.query('SELECT 1 FROM review_profiles WHERE project_id=$1',[projectId])).rowCount)
           return {ok:false as const,error:'请先在「最终交付审查」设置项目规则'}
-        const originals = (await tx.query('SELECT * FROM triggers WHERE project_id=$1 AND id=ANY($2) ORDER BY at, id', [projectId, decidedTriggers])).rows
-        const first = originals.find(row => row.id === eval_.primary) ?? originals[0]
-        const memberName = await this.pickMember(tx, projectId, input.member ?? null)
-        if (memberName === null) return { ok: false as const, error: '请先接入可用的 Worker，再指派执行者' }
-        const tid = mkTicketId(threadKey)
-        const t: TicketRow = {
-          id: tid, project_id: projectId,
-          title: input.title ?? (String(first.text ?? '').slice(0, 60) || `工单 ${threadKey}`),
-          created_at: nowIso(), updated_at: nowIso(), ended: null,
-          mandate: {
-            strength: (first.person === true) ? 'explicit' : 'inferred',
-            scope: input.scope ?? '单条消息请求的完整执行',
-            basis: { via: 'addressed' },
-            actor: { source: String(first.source ?? ''), id: String(first.actor_id ?? '') },
-            policyVersion: 'v1',
-            router: direct?.router ?? (router?.name as string|undefined),
-            judge:input.judge===true,
-            ...direct,
-          },
-          channels: [{ source: String(first.source), thread: threadKey }],
-          follows: [], inputs: originals.map(row => ({
-            id:shortId('in'), triggerId:String(row.id), person:row.person === true, text:String(row.text),
-          })), assignments: [], delivery: null, latest_report: null,
-        }
-        const agentRow = await tx.query(`SELECT a.id, a.name FROM agents a JOIN members m ON m.agent_id = a.id
-          WHERE m.project_id = $1 AND m.display_name = $2 AND a.status = 'active'`, [projectId, memberName])
+      const originals = (await tx.query('SELECT * FROM triggers WHERE project_id=$1 AND id=ANY($2) ORDER BY at, id', [projectId, decidedTriggers])).rows
+      const first = originals.find(row => row.id === eval_.primary) ?? originals[0]
+      const plan = direct?.kind ?? (input.goal ? 'goal' : undefined)
+      if (plan === undefined && /总目标|总任务/.test(input.title || String(first.text || '')))
+        return { ok: false as const, error: '总目标应由 Router 持有，用 decide --kind goal' }
+      if (plan && input.member) return { ok: false as const, error: '目标由总工持有，不可指定执行者' }
+      if (!plan && stageLike(input.title || String(first.text || '')))
+        return { ok: false as const, error: '阶段门槛不能作为执行单，请用 goal-create 或 decide --kind goal' }
+      if (!plan && !input.member?.trim())
+        return { ok: false as const, error: '请明确选择执行者，或用 --kind goal 由总工负责。' }
+      const memberName = plan ? '' : await this.pickMember(tx, projectId, input.member ?? null)
+      if (memberName === null) return { ok: false as const, error: '请先接入可用的 Worker，再指派执行者' }
+      const tid = mkTicketId(threadKey)
+      const t: TicketRow = {
+        id: tid,
+        project_id: projectId,
+        title: input.title ?? (String(first.text ?? '').slice(0, 60) || `工单 ${threadKey}`),
+        created_at: nowIso(),
+        updated_at: nowIso(),
+        ended: null,
+        mandate: {
+          strength: first.person === true ? 'explicit' : 'inferred',
+          scope: input.scope ?? '单条消息请求的完整执行',
+          basis: { via: 'addressed' },
+          actor: { source: String(first.source ?? ''), id: String(first.actor_id ?? '') },
+          policyVersion: 'v1',
+          router: direct?.router ?? (router?.name as string | undefined),
+          judge: input.judge === true,
+          kind: plan,
+          ...direct,
+        },
+        channels: [{ source: String(first.source), thread: threadKey }],
+        follows: [],
+        inputs: originals.map((row) => ({
+          id: shortId('in'),
+          triggerId: String(row.id),
+          person: row.person === true,
+          text: String(row.text),
+        })),
+        assignments: [],
+        delivery: null,
+        latest_report: null,
+      }
+      if (!plan) {
+        const agentRow = await tx.query(
+          `SELECT a.id, a.name FROM agents a JOIN members m ON m.agent_id = a.id
+          WHERE m.project_id = $1 AND m.display_name = $2 AND a.status = 'active'`,
+          [projectId, memberName],
+        )
         const assignment: AssignmentRecord = {
-          id: shortId('a'), member: memberName,
+          id: shortId('a'),
+          member: memberName,
           agentId: agentRow.rows.length > 0 ? String((agentRow.rows[0] as Record<string, unknown>).id) : null,
-          state: 'pending', launches: 0,
+          state: 'pending',
+          launches: 0,
         }
         t.assignments.push(assignment)
         assignmentId=assignment.id
-        await tx.query(
+      }
+      await tx.query(
           `INSERT INTO tickets (id, project_id, title, mandate, channels, follows, inputs, assignments, latest_report)
            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
           [tid, projectId, t.title, JSON.stringify(t.mandate), JSON.stringify(t.channels),
            JSON.stringify(t.follows), JSON.stringify(t.inputs), JSON.stringify(t.assignments), null]
         )
-        await tx.query('INSERT INTO decisions (id, project_id, thread_key, kind, trigger_ids, ticket_id, reason, decided_by) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)',
+      await tx.query('INSERT INTO decisions (id, project_id, thread_key, kind, trigger_ids, ticket_id, reason, decided_by) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)',
           [dId, projectId, threadKey, 'accept', JSON.stringify(decidedTriggers), tid,
            JSON.stringify([{ code: 'accepted', text: input.reason ?? 'Router 接单' }]), decidedBy])
-        // 订阅：该线程后续消息扇出到此工单
-        if (th.state.subscriptions.includes(tid) === false) th.state.subscriptions.push(tid)
-        if (th.state.evaluating != null && th.state.evaluating.triggerIds.every(x => decidedTriggers.includes(x))) th.state.evaluating = null
-        await tx.query('UPDATE threads SET state = $1 WHERE project_id = $2 AND key = $3',
+      // 订阅：该线程后续消息扇出到此工单
+      if (th.state.subscriptions.includes(tid) === false) th.state.subscriptions.push(tid)
+      if (th.state.evaluating != null && th.state.evaluating.triggerIds.every(x => decidedTriggers.includes(x))) th.state.evaluating = null
+      await tx.query('UPDATE threads SET state = $1 WHERE project_id = $2 AND key = $3',
           [JSON.stringify(th.state), projectId, threadKey])
-        await tx.query('INSERT INTO events (project_id, kind, payload) VALUES ($1,$2,$3)',
+      await tx.query('INSERT INTO events (project_id, kind, payload) VALUES ($1,$2,$3)',
           [projectId, 'ticket.created', JSON.stringify({ ticketId: tid, thread: threadKey, member: memberName })])
-        await this.enqueueEffect(tx, projectId, 'launch', `t:${tid}`, { ticketId: tid, assignmentId: assignment.id })
-        await this.queueReply(tx, projectId, tid, 'acknowledgement', threadKey, `已接单：${t.title}，指派给 ${memberName}。`)
-        createdTicket = tid
-      } else {
-        const kind = input.kind
-        await tx.query('INSERT INTO decisions (id, project_id, thread_key, kind, trigger_ids, reason, decided_by) VALUES ($1,$2,$3,$4,$5,$6,$7)',
+      if (!plan) await this.enqueueEffect(tx, projectId, 'launch', `t:${tid}`, { ticketId: tid, assignmentId })
+      else
+        await this.alert(
+          tx,
+          t,
+          plan === 'goal'
+            ? '总目标已交给你，使用 ticket 查看要求并拆出可执行工单。'
+            : '阶段门槛已登记，不生成执行派工。',
+        )
+      await this.queueReply(
+        tx,
+        projectId,
+        tid,
+        'acknowledgement',
+        threadKey,
+        plan ? `目标由总工 ${t.mandate.router} 跟进。` : `已接单：${t.title}，指派给 ${memberName}。`,
+      )
+      createdTicket = tid
+    } else {
+      const kind = input.kind
+      await tx.query('INSERT INTO decisions (id, project_id, thread_key, kind, trigger_ids, reason, decided_by) VALUES ($1,$2,$3,$4,$5,$6,$7)',
           [dId, projectId, threadKey, kind, JSON.stringify(decidedTriggers),
             JSON.stringify([{ code: kind, text: input.reason ?? '' }]), decidedBy])
-        if (th.state.evaluating != null && th.state.evaluating.triggerIds.every(x => decidedTriggers.includes(x))) th.state.evaluating = null
-        if (kind === 'stop' || kind === 'unavailable') {
+      if (th.state.evaluating != null && th.state.evaluating.triggerIds.every(x => decidedTriggers.includes(x))) th.state.evaluating = null
+      if (kind === 'stop' || kind === 'unavailable') {
           th.state.queued = []
           th.state.expired = 0
         }
-        await tx.query('UPDATE threads SET state = $1 WHERE project_id = $2 AND key = $3',
+      await tx.query('UPDATE threads SET state = $1 WHERE project_id = $2 AND key = $3',
           [JSON.stringify(th.state), projectId, threadKey])
-        if (kind === 'stop') {
+      if (kind === 'stop') {
           await this.queueReply(tx, projectId, null, 'answer', threadKey, `Router 停止此线程上的新工作：${input.reason ?? ''}`)
         }
-      }
-      await tx.query(`UPDATE agent_messages SET read_at=now() WHERE project_id=$1 AND kind='candidate'
+    }
+    await tx.query(`UPDATE agent_messages SET read_at=now() WHERE project_id=$1 AND kind='candidate'
         AND payload->>'evalId'=$2 AND read_at IS NULL`, [projectId, eval_.id])
-      await this.bump(tx, projectId)
-      return { ok: true as const, ticketId: createdTicket ?? undefined, assignmentId, assignee:input.member }
+    await this.bump(tx, projectId)
+    return { ok: true as const, ticketId: createdTicket ?? undefined, assignmentId, assignee:input.member }
   }
 
   // Issue a mandate without a pre-existing candidate. The normal decision, event and
   // effect writers still run, inside the same transaction as the idempotency receipt.
-  async createTicket(pid:string, actor:{name:string;role:string;id:string},
-    b:{title?:string;scope?:string;member?:string;parentId?:string;requestId?:string;router?:string;judge?:boolean}){
+  async createTicket(
+    pid: string,
+    actor: { name: string; role: string; id: string },
+    b: {
+      title?: string
+      scope?: string
+      member?: string
+      parentId?: string
+      requestId?: string
+      router?: string
+      judge?: boolean
+      kind?: WorkKind
+      target?: number
+      question?: number
+      strict?: boolean
+    },
+  ) {
     const title=String(b.title??'').trim(), scope=String(b.scope??'').trim(), member=String(b.member??'').trim()
     const key=String(b.requestId??'').trim(),parentId=String(b.parentId??'').trim()
     const reject=(error:string)=>({ok:false,error})
-    if(!title||!scope||!member||!key||title.length>240||scope.length>12000||key.length>150)
+    const plan = b.kind
+    if (plan !== undefined && !['goal', 'milestone'].includes(plan)) return reject('未知工单类型')
+    if (plan && (member || !['human', 'router'].includes(actor.role)))
+      return reject('只有人类或总工可以建目标，不能指定执行者')
+    if (!plan && /总目标|总任务/.test(title)) return reject('请用「交给总工」或 goal-create 创建总目标')
+    if (!plan && stageLike(title)) return reject('阶段门槛请用 goal-create --kind milestone 记录，不能派给执行者')
+    if (b.kind === 'milestone' && b.judge) return reject('阶段门槛独立核对，最终审查应挂在总目标上')
+    if (
+      !title ||
+      !scope ||
+      (!plan && !member) ||
+      !key ||
+      title.length > 240 ||
+      scope.length > 12000 ||
+      key.length > 150
+    )
       return reject('请填写标题、范围、执行者和唯一 requestId')
     const who=actor.role+':'+actor.id
-    const fingerprint=hashId(title,scope,member,parentId,String(b.router??''),String(b.judge===true))
-    const result=await this.db.tx(async tx=>{
+    const fingerprint = hashId(
+      title,
+      scope,
+      member,
+      parentId,
+      String(b.router ?? ''),
+      String(b.judge === true),
+      ...(plan || b.strict ? [String(plan), String(b.target), String(b.question), String(b.strict === true)] : []),
+    )
+    const result = await this.db.tx(async (tx) => {
       await tx.query('SELECT pg_advisory_xact_lock(hashtext($1))',[pid+who+key])
       const prior=(await tx.query('SELECT * FROM dispatch_receipts WHERE project_id=$1 AND actor=$2 AND request_id=$3',[pid,who,key])).rows[0]
       if(prior) return prior.fingerprint===fingerprint?{...(prior.result as object),ok:true,replayed:true}:reject('此请求键已用于另一项任务')
+      await lockTree(tx, pid)
       const settings=(await tx.query("SELECT settings FROM projects WHERE id=$1",[pid])).rows[0]?.settings as Record<string,unknown>
       if(settings.paused===true)return reject('项目已暂停接单')
-      if(!await this.pickMember(tx,pid,member))return reject('请选择本项目有效的执行者')
+      if (!plan && !(await this.pickMember(tx, pid, member))) return reject('请选择本项目有效的执行者')
       const parent=parentId?await this.loadTicket(tx,pid,parentId):null
-      if(parentId&&(!parent||parent.ended||parent.mandate.parentId))return reject('请选择未结束的一级工单')
+      if (parentId && (!parent || parent.ended || parent.mandate.trashed))
+        return reject('请选择当前项目未结束的上级任务')
+      if (parent) {
+        const depth = (
+          await tx.query(
+            `WITH RECURSIVE chain AS (
+         SELECT id,mandate->>'parentId' AS parent FROM tickets WHERE project_id=$1 AND id=$2
+         UNION SELECT t.id,t.mandate->>'parentId' FROM tickets t JOIN chain c ON c.parent=t.id WHERE t.project_id=$1
+         ) SELECT count(*)::int AS depth FROM chain`,
+            [pid, parent.id],
+          )
+        ).rows[0]
+        if (Number(depth.depth) >= 32) return reject('层级超过 32 层，请减少嵌套')
+        const err = await stageBlock(tx, pid, parent.id)
+        if (err && !plan) return reject(err)
+        if (parent.latest_report?.state === 'ready') return reject('请先退回上级交付再继续拆分')
+      }
+      if (plan === 'goal' && parentId) return reject('总目标应位于顶层')
+      if (plan === 'milestone' && (!parent || parent.mandate.kind !== 'goal'))
+        return reject('里程碑必须挂在总目标下')
+      if (
+        b.target !== undefined &&
+        (plan !== 'milestone' ||
+          !Number.isFinite(b.target) ||
+          b.target <= 0 ||
+          ![3, 4].includes(b.question!) ||
+          !(await tx.query("SELECT 1 FROM review_profiles WHERE project_id=$1 AND mode='flatbread'", [pid]))
+            .rowCount)
+      )
+        return reject('请检查题号、秒数和本项目的审查设置')
+      const step = plan === 'milestone' ? await this.nextStep(tx, pid, parentId) : undefined
       let router=actor.role==='router'?actor.name:parent?.mandate.router||b.router
-      if(actor.role==='worker'){
+      if (plan && !router) return reject('请指定负责总工')
+      if (actor.role === 'worker') {
         const assignment=parent?.assignments.at(-1)
-        if(!parent||assignment?.agentId!==actor.id||assignment.state!=='running')return reject('组长仅能拆分自己已认领的一级工单')
+        if (
+          plan ||
+          parent?.mandate.kind ||
+          !parent ||
+          assignment?.agentId !== actor.id ||
+          assignment.state !== 'running'
+        )
+          return reject('组长仅能拆分自己已认领的执行单')
         const allowed=await tx.query(`SELECT 1 FROM agents WHERE project_id=$1 AND name=$2 AND profile->>'manager'=$3 AND status='active'`,[pid,member,actor.name])
         if(!allowed.rowCount)return reject('只能派给负责人指定的直属下级')
-      }else if(actor.role!=='router'&&actor.role!=='human')return reject('无派单权限')
+      } else if(actor.role!=='router'&&actor.role!=='human')return reject('无派单权限')
       if(actor.role==='router'&&parent?.mandate.router&&parent.mandate.router!==actor.name)return reject('这项任务由其他总工负责')
       if(router && !(await tx.query("SELECT 1 FROM agents WHERE project_id=$1 AND role='router' AND status='active' AND name=$2",[pid,router])).rowCount)
         return reject('总工已停用，请重新选择')
@@ -330,14 +493,33 @@ export class Engine {
         VALUES ($1,$2,$3,$4,$5,$6,$7,$4,$8)`,[triggerId,pid,source,threadId,actor.name,actor.role==='human'?'human':'agent',actor.role==='human',scope])
       await tx.query('INSERT INTO thread_links(trigger_id,project_id,thread_key,at,person) VALUES ($1,$2,$3,now(),$4)',[triggerId,pid,threadId,actor.role==='human'])
       await tx.query("INSERT INTO events(project_id,kind,payload) VALUES ($1,'trigger.received',$2)",[pid,JSON.stringify({triggerId,thread:threadId,actor:actor.name})])
-      const r=await this.decideTx(tx,pid,actor.role+':'+actor.name,{kind:'accept',title,scope,member,triggerIds:[triggerId]},
-        {creator:actor.name,...(router?{router}:{}),parentId:parentId||undefined,judge:b.judge===true})
+      const r = await this.decideTx(
+        tx,
+        pid,
+        actor.role + ':' + actor.name,
+        { kind: 'accept', title, scope, member, triggerIds: [triggerId] },
+        {
+          creator: actor.name,
+          ...(router ? { router } : {}),
+          parentId: parentId || undefined,
+          judge: b.judge === true,
+          kind: plan,
+          step,
+          target: b.target,
+          question: b.target ? b.question : undefined,
+          strict: b.strict === true || !!parent?.mandate.strict || !!parent?.mandate.kind,
+        },
+      )
       if(!r.ok)throw new Error(r.error)
-      if(parent){
-        parent.latest_report=null
+      if (parent) {
         parent.updated_at=nowIso()
         await this.saveTicket(tx,parent)
-        await this.noticeWorkers(tx,pid,parent.id,'新增子任务 '+r.ticketId+' · '+title+' → '+member)
+        await this.noticeWorkers(
+          tx,
+          pid,
+          parent.id,
+          '新增子任务 ' + r.ticketId + ' · ' + title + ' → ' + (member || router),
+        )
       }
       const receipt={...r,triggerId,threadId,requestId:key}
       await tx.query('INSERT INTO dispatch_receipts(project_id,actor,request_id,fingerprint,result) VALUES ($1,$2,$3,$4,$5)',[pid,who,key,fingerprint,JSON.stringify(receipt)])
@@ -369,8 +551,395 @@ export class Engine {
     return result
   }
 
-  private async deliveryBlock(tx:Tx,t:TicketRow){
-    if((await tx.query(`SELECT 1 FROM tickets WHERE project_id=$1 AND mandate->>'parentId'=$2 AND ended IS NULL LIMIT 1`,[t.project_id,t.id])).rowCount)
+  private async alert(tx: Tx, t: TicketRow, text: string) {
+    await tx.query(
+      `INSERT INTO agent_messages(project_id,agent_id,kind,payload)
+       SELECT project_id,id,'notice',$3 FROM agents WHERE project_id=$1 AND role='router' AND status='active' AND name=$2`,
+      [t.project_id, t.mandate.router, JSON.stringify({ ticketId: t.id, title: t.title, text })],
+    )
+  }
+
+  private async nextStep(tx: Tx, pid: string, parent: string) {
+    const [row] = (
+      await tx.query(
+        `SELECT coalesce(max((mandate->>'step')::int),0)+1 AS next FROM tickets
+      WHERE project_id=$1 AND mandate->>'parentId'=$2 AND mandate->>'kind'='milestone'`,
+        [pid, parent],
+      )
+    ).rows
+    return Number(row.next)
+  }
+
+  private async matchesReview(tx: Tx, t: TicketRow, revision: string) {
+    return !!(
+      await tx.query(
+        `SELECT 1 FROM review_links l JOIN review_runs r ON l.run_id=r.id
+     WHERE l.ticket_id=$1 AND r.project_id=$2 AND r.revision=$3`,
+        [t.id, t.project_id, revision],
+      )
+    ).rowCount
+  }
+
+  async reportGoal(pid: string, id: string, who: Operator, submit: boolean, summary: string, evidence?: Evidence) {
+    return this.mutateTicket(pid, id, async (t, tx) => {
+      if (who.role !== 'router' || t.mandate.router !== who.name || !t.mandate.kind || t.ended)
+        return '仅负责总工可汇报未结束的目标'
+      if (!summary.trim() || summary.length > 8000) return '请用简短的话说明结果'
+      if (!evidence) return '总工请用 --method、--test、--evidence、--next 写清证据，未测进度用 --untested 写原因'
+      const problem = validateEvidence(evidence, submit) || (await stageBlock(tx, pid, id))
+      if (problem) return problem
+      if (!submit && evidence?.run) {
+        const err = await verifyRun(tx, t, evidence, false)
+        if (err) return err
+      }
+      if (submit) {
+        const reason = (await this.deliveryBlock(tx, t)) || (await verifyRun(tx, t, evidence))
+        if(reason)return reason
+        if (t.mandate.judge && (!evidence?.revision || !(await this.matchesReview(tx, t, evidence.revision))))
+          return '请使用 --revision 或 --run 指明关联审查通过的提交'
+      }
+      const at = nowIso()
+      t.latest_report = { state: submit ? 'ready' : 'progress', summary, evidence, at, author: who.name }
+      t.updated_at = at
+      const complete = submit && t.mandate.kind === 'milestone'
+      if (complete) {
+        t.ended = { at, outcome: 'approved', by: who.name, reason: summary }
+        await this.alert(tx, t, '阶段达成，检查下一阶段。')
+      }
+      await tx.query("INSERT INTO events(project_id,kind,payload) VALUES ($1,'report.recorded',$2)", [
+        pid,
+        JSON.stringify({ ticketId: id, actor: who.name, state: t.latest_report.state, summary, evidence }),
+      ])
+      if (complete)
+        await tx.query("INSERT INTO events(project_id,kind,payload) VALUES ($1,'ticket.ended',$2)", [
+          pid,
+          JSON.stringify({ ticketId: id, outcome: 'approved', by: who.name }),
+        ])
+      return null
+    })
+  }
+
+  async changeTasks(pid: string, who: Operator, b: TaskChange) {
+    const reject=(error:string)=>({ok:false,error})
+    const action = b.action
+    const human = who.role === 'human'
+    if (
+      !Array.isArray(b.ids) ||
+      b.ids.length < 1 ||
+      b.ids.length > 200 ||
+      !b.ids.every((i) => typeof i === 'string')
+    )
+      return reject('请选择 1 到 200 项')
+    if (!['edit', 'move', 'trash', 'restore', 'handover', 'convert'].includes(action))
+      return reject('不支持该操作')
+    if (
+      !human &&
+      !(
+        (who.role === 'router' && ['edit', 'move'].includes(action)) ||
+        (who.role === 'worker' && action === 'edit')
+      )
+    )
+      return reject('删除、恢复、转换和更换总工仅限人类')
+    if (action === 'handover' && !who.owner) return reject('更换总工需要项目负责人权限')
+    if (['edit', 'convert'].includes(action) && b.ids.length !== 1) return reject('请逐项修改')
+    const result = await this.db.tx(async (tx) => {
+      await lockTree(tx, pid)
+      const records = (
+        await tx.query('SELECT * FROM tickets WHERE project_id=$1 ORDER BY id FOR UPDATE', [pid])
+      ).rows.map((r) => this.parseTicket(r))
+      const all = new Map(records.map((t) => [t.id, t]))
+      const ids = new Set(b.ids)
+      const selected = records.filter((t) => ids.has(t.id))
+      if (selected.length !== ids.size) return reject('请选择本项目内的记录')
+      const dest = b.parentId ? all.get(b.parentId) : undefined
+      const parent = (t: TicketRow) => all.get(t.mandate.parentId || '')
+      const sub = new Map<string, TicketRow[]>()
+      for (const t of records)
+        if (t.mandate.parentId) {
+          if (!sub.has(t.mandate.parentId)) sub.set(t.mandate.parentId, [])
+          sub.get(t.mandate.parentId)!.push(t)
+        }
+      const children = (t: TicketRow) => sub.get(t.id) || []
+      const roots = selected.filter((t) => {
+        for (let p = parent(t); p; p = parent(p)) if (ids.has(p.id)) return false
+        return true
+      })
+      const group = new Set<TicketRow>()
+      const visit = (t: TicketRow) => {
+        if (group.has(t)) return
+        group.add(t)
+        for (const child of children(t)) {
+          if (
+            action === 'restore'
+              ? child.mandate.trashed?.batch === t.mandate.trashed?.batch
+              : !child.mandate.trashed
+          )
+            visit(child)
+        }
+      }
+      for (const t of roots) visit(t)
+      if (action === 'restore' && selected.some((t) => !group.has(t))) return reject('请先恢复上级批次')
+      for (const t of selected) {
+        if (!!t.mandate.trashed !== (action === 'restore')) return reject('工单状态已变化，请刷新')
+        if (!human && who.role === 'router' && t.mandate.router !== who.name)
+          return reject('无权管理其他总工的工单')
+        if (who.role === 'worker') {
+          const a = parent(t)?.assignments.at(-1)
+          const child = t.assignments.at(-1)
+          if (
+            !a ||
+            a.agentId !== who.id ||
+            a.state !== 'running' ||
+            !child ||
+            t.mandate.kind ||
+            t.mandate.creator !== who.name ||
+            !(
+              await tx.query(
+                "SELECT 1 FROM agents WHERE project_id=$1 AND id=$2 AND profile->>'manager'=$3 AND status='active'",
+                [pid, child.agentId, who.name],
+              )
+            ).rowCount
+          )
+            return reject('只能编辑自己在已认领父单下分配给直属下级的执行单')
+        }
+        if (t.ended && ['edit', 'convert'].includes(action)) return reject('已完成记录不能改写')
+      }
+      const first = selected[0]
+      if (action === 'edit') {
+        if (
+          typeof b.title !== 'string' ||
+          !b.title.trim() ||
+          b.title.length > 240 ||
+          typeof b.scope !== 'string' ||
+          !b.scope.trim() ||
+          b.scope.length > 12000
+        )
+          return reject('请填写标题和范围')
+        if (first.title === b.title.trim() && first.mandate.scope === b.scope.trim()) return { ok: true, count: 0 }
+        if (!first.mandate.kind && (stageLike(b.title) || /总目标|总任务/.test(b.title)))
+          return reject('门槛须转为里程碑')
+      }
+      if (action === 'move') {
+        if (b.parentId && (!dest || dest.ended || dest.mandate.trashed || dest.latest_report?.state === 'ready'))
+          return reject('上级须处于进行中')
+        if (roots.some((t) => parent(t)?.ended)) return reject('不能改写已结束上级的任务结构')
+        if (dest && group.has(dest)) return reject('不能移入自己或自己的下级')
+        if (dest && (await stageBlock(tx, pid, dest.id))) return reject('前一阶段尚未完成')
+        if (roots.some((t) => t.mandate.kind)) return reject('阶段归属和顺序固定，请移动执行单')
+        if (!human && [...group].some((t) => t.mandate.router !== who.name))
+          return reject('不能移动其他总工的分支')
+        if (dest && roots.some((t) => t.mandate.router !== dest.mandate.router))
+          return reject('请先统一负责总工，再移动工单')
+        if (!human) {
+          const scope = (t?: TicketRow) => {
+            for (let p = t; p; p = parent(p)) if (p.mandate.kind || p.mandate.judge) return p.id
+          }
+          if (roots.some((t) => scope(parent(t)) && scope(parent(t)) !== scope(dest)))
+            return reject('移出当前阶段或审查范围需要人类操作')
+        }
+        let depth = 0
+        for (let p = dest; p; p = parent(p)) depth++
+        const top = new Set(roots)
+        for (const child of group) {
+          let d = 1
+          for (let p = child; p && !top.has(p); p = parent(p)!) d++
+          if (d + depth > 32) return reject('层级超过 32 层，请减少嵌套')
+        }
+      }
+      if (action === 'restore' && roots.some((t) => parent(t)?.mandate.trashed)) return reject('请先恢复上级任务')
+      if (action === 'handover' || action === 'convert') {
+        if (action === 'handover' && roots.some((t) => parent(t) || t.ended))
+          return reject('请选最上层工单，整棵分支一起交接')
+        if (action === 'convert') {
+          if (
+            b.judge === true &&
+            (b.kind !== 'goal' ||
+              !(await tx.query('SELECT 1 FROM review_profiles WHERE project_id=$1', [pid])).rowCount)
+          )
+            return reject('请先配置最终交付审查')
+          if (dest?.mandate.trashed || parent(first)?.ended) return reject('不能修改已归档分支')
+          if (first.mandate.kind || !['goal', 'milestone'].includes(b.kind!)) return reject('只能转换执行单')
+          if (
+            b.kind === 'milestone' &&
+            (!dest ||
+              dest.ended ||
+              dest.mandate.kind !== 'goal' ||
+              dest.latest_report?.state === 'ready' ||
+              group.has(dest))
+          )
+            return reject('请选择进行中的总目标')
+          if (b.kind === 'milestone' && group.size > 1) return reject('请先移动下级，再把此单转为阶段')
+          if (
+            b.target !== undefined &&
+            (b.kind !== 'milestone' ||
+              !Number.isFinite(b.target) ||
+              b.target <= 0 ||
+              ![3, 4].includes(b.question!) ||
+              !(await tx.query("SELECT 1 FROM review_profiles WHERE project_id=$1 AND mode='flatbread'", [pid]))
+                .rowCount)
+          )
+            return reject('请检查题号、秒数和本项目的审查设置')
+        }
+        const router = action === 'convert' && b.kind === 'milestone' ? dest?.mandate.router : b.router
+        if (
+          !router ||
+          !(
+            await tx.query(
+              "SELECT 1 FROM agents WHERE project_id=$1 AND name=$2 AND role='router' AND status='active'",
+              [pid, router],
+            )
+          ).rowCount
+        )
+          return reject('请指定有效总工')
+        b.router = router
+        if (!who.owner && [...group].some((t) => t.mandate.router !== router))
+          return reject('更换总工需要负责人权限')
+      }
+      const at = nowIso(),
+        batch = shortId('batch')
+      const touched =
+        action === 'edit'
+          ? [first]
+          : action === 'move' && !dest?.mandate.kind && !dest?.mandate.strict
+            ? roots
+            : [...group]
+      const labels = {
+        edit: '更新标题和范围',
+        move: '调整任务归属',
+        trash: '移入回收站',
+        restore: '恢复历史记录',
+        handover: '更换总工',
+        convert: '转换为规划节点',
+      }
+      const oldParents = roots.map((t) => t.mandate.parentId)
+      for (const t of touched) {
+        if (['convert', 'handover'].includes(action) && t.ended) continue
+        const prev = {
+          title: t.title,
+          parentId: t.mandate.parentId,
+          router: t.mandate.router,
+          scope: action === 'edit' ? t.mandate.scope : undefined,
+        }
+        const note = String(b.note || '').slice(0, 2000)
+        if (action === 'trash' || (action === 'convert' && t === first)) {
+          if (!t.ended) await this.noticeWorkers(tx, pid, t.id, '原派工已撤销，停止执行：' + t.title)
+          for (const a of t.assignments)
+            if (a.state !== 'ended') {
+              a.state = 'ended';
+              a.endedAt = at
+            }
+          await tx.query(
+            "UPDATE agent_messages SET read_at=now() WHERE project_id=$1 AND read_at IS NULL AND (payload->'report'->>'ticketId'=$2 OR (payload->>'ticketId'=$2 AND kind IN ('assignment','input')))",
+            [pid, t.id],
+          )
+        }
+        if (action === 'trash') {
+          t.mandate.trashed = { by: who.name, at, batch }
+          t.ended ??= { at, outcome: 'stopped', by: who.name, reason: '人类删除，原派工已停止' }
+        } else if (action === 'restore') {
+          delete t.mandate.trashed
+        } else if (action === 'edit') {
+          t.title = b.title!.trim()
+          t.mandate.scope = b.scope!.trim()
+          t.latest_report = null
+          t.inputs.push({ id: shortId('in'), text: '范围更新 · ' + t.mandate.scope, person: human })
+          const a = t.assignments.at(-1)
+          if (a) a.question = undefined
+          await tx.query(
+            `UPDATE agent_messages SET payload=payload||jsonb_build_object('title',$3::text,'scope',$4::text)
+             WHERE project_id=$1 AND read_at IS NULL AND kind='assignment' AND payload->>'ticketId'=$2`,
+            [pid, t.id, t.title, t.mandate.scope],
+          )
+        } else if (action === 'move') {
+          if (roots.includes(t)) t.mandate.parentId = dest?.id
+          if (dest?.mandate.kind || dest?.mandate.strict) {
+            if (!t.ended && t.latest_report?.state === 'ready' && validateEvidence(t.latest_report.evidence, true))
+              t.latest_report = null
+            t.mandate.strict = true
+          }
+        } else {
+          if (action === 'convert' && t === first) {
+            t.mandate.kind = b.kind
+            if (b.judge === true) t.mandate.judge = true
+            t.latest_report = null
+            t.delivery = null
+            delete t.mandate.progress
+            t.mandate.parentId = b.kind === 'milestone' ? dest!.id : undefined
+            if (b.kind === 'milestone') {
+              t.mandate.step = await this.nextStep(tx, pid, dest!.id)
+              t.mandate.target = b.target
+              t.mandate.question = b.target ? b.question : undefined
+            }
+          }
+          if (action === 'convert') {
+            t.mandate.strict = true
+            if (t.latest_report?.state === 'ready' && validateEvidence(t.latest_report.evidence, true))
+              t.latest_report = null
+          }
+          if (t.mandate.router !== b.router && t.mandate.kind && t.latest_report?.state === 'ready')
+            t.latest_report = null
+          if (t.mandate.router !== b.router) await this.alert(tx, t, '已交接给 ' + b.router + '，请停止调度。')
+          t.mandate.router = b.router
+          await tx.query(
+            `UPDATE agent_messages SET payload=payload||jsonb_build_object('router',$3::text)
+            WHERE project_id=$1 AND read_at IS NULL AND kind='assignment' AND payload->>'ticketId'=$2`,
+            [pid, t.id, b.router],
+          )
+          if (note) t.inputs.push({ id: shortId('in'), text: '交接说明 · ' + note, person: true })
+          await tx.query(
+            "UPDATE agent_messages SET read_at=now() WHERE project_id=$1 AND read_at IS NULL AND payload->'report'->>'ticketId'=$2",
+            [pid, t.id],
+          )
+        }
+        const summary = who.name + ' · ' + labels[action] + (action === 'handover' ? ' → ' + b.router : '')
+        if (!t.ended) {
+          await this.alert(tx, t, summary + (note ? ' · ' + note : '') + '，请用 ticket 查看完整上下文。')
+          if (!t.mandate.kind) await this.noticeWorkers(tx, pid, t.id, summary + '，请重新读取 ticket。')
+        }
+        t.updated_at = at
+        await this.saveTicket(tx, t)
+        await tx.query('INSERT INTO events(project_id,kind,payload) VALUES ($1,$2,$3)', [
+          pid,
+          'ticket.' + action,
+          JSON.stringify({
+            ticketId: t.id,
+            actor: who.name,
+            summary,
+            prev,
+            parentId: t.mandate.parentId,
+            router: t.mandate.router,
+            batch,
+          }),
+        ])
+      }
+      // Changing a branch invalidates any stale acceptance request on either parent.
+      if (action !== 'handover') {
+        const impacted = new Set([dest?.id, ...oldParents])
+        for (const id of impacted)
+          if (id && !ids.has(id))
+            await tx.query(
+              "UPDATE tickets SET latest_report=NULL WHERE project_id=$1 AND id=$2 AND ended IS NULL AND latest_report->>'state'='ready'",
+              [pid, id],
+            )
+      }
+      await this.bump(tx,pid)
+      return { ok: true, count: touched.length }
+    })
+    if(result.ok)this.events.afterWrite(pid)
+    return result
+  }
+
+  private async deliveryBlock(tx: Tx, t: TicketRow) {
+    const locked = await stageBlock(tx, t.project_id, t.id)
+    if (locked) return locked
+    if (
+      (
+        await tx.query(
+          `SELECT 1 FROM tickets WHERE project_id=$1 AND mandate->>'parentId'=$2 AND NOT(mandate ? 'trashed') AND (ended IS NULL OR ended->>'outcome' NOT IN ('approved','merged','stopped') OR (mandate->>'kind'='milestone' AND ended->>'outcome'='stopped')) LIMIT 1`,
+          [t.project_id, t.id],
+        )
+      ).rowCount
+    )
       return '请先完成并验收子任务'
     if(t.mandate.judge){
       const run=(await tx.query(`SELECT r.revision FROM review_links l JOIN review_runs r ON l.run_id=r.id
@@ -382,7 +951,6 @@ export class Engine {
     }
     return null
   }
-
 
   /** Worker 认领派工（assignmentStarted）。 */
   async assignmentAck(projectId: string, agentId: string, assignmentId: string): Promise<{ ok: boolean; error?: string }> {
@@ -416,15 +984,40 @@ export class Engine {
   }
 
   /** Worker 报告（Report）。ready/无跟随线程 → 待验收；blocked+question → 待人工。 */
-  async report(projectId: string, agentId: string, ticketId: string,
-    state: 'progress' | 'waiting' | 'ready' | 'blocked' | 'failed' | 'dropped', summary: string, question?: string,progress?:number):
-    Promise<{ ok: boolean; error?: string }> {
+  async report(
+    projectId: string,
+    agentId: string,
+    ticketId: string,
+    state: 'progress' | 'waiting' | 'ready' | 'blocked' | 'failed' | 'dropped',
+    summary: string,
+    question?: string,
+    progress?: number,
+    evidence?: Evidence,
+  ): Promise<{ ok: boolean; error?: string }> {
     return this.mutateTicket(projectId, ticketId, async (t, tx) => {
       const a = [...t.assignments].reverse().find(x => x.state !== 'ended')
       if (a == null) return '工单没有进行中的派工'
       if (a.agentId !== agentId || a.state === 'ended') return '这张派工不指派给你'
       if (a.state !== 'running') return '请先认领派工'
       if (!summary.trim()) return '请填写报告内容'
+      const algorithm =
+        ['ready', 'progress'].includes(state) &&
+        !!(await tx.query("SELECT 1 FROM review_profiles WHERE project_id=$1 AND mode='flatbread'", [projectId]))
+          .rowCount
+      if (state === 'progress' && algorithm && !evidence)
+        return '请附测试证据，未测试用 --method 具体做法 --untested 原因 --next 下一步'
+      const strict = state === 'ready' && (!!t.mandate.strict || algorithm)
+      const problem = validateEvidence(evidence, strict) || (await verifyRun(tx, t, evidence))
+      if (problem) return problem
+      if (state === 'ready' && evidence?.untested) return '未测试请用 progress 或 blocked'
+      if (state === 'ready' && question) return '还需决策请用 blocked'
+      if (
+        state === 'ready' &&
+        t.mandate.judge &&
+        evidence?.revision &&
+        !(await this.matchesReview(tx, t, evidence.revision))
+      )
+        return '该提交与关联审查不一致'
       a.interrupted = false
       a.recoveryNote = undefined
       if (state==='ready'||state==='dropped') {
@@ -437,19 +1030,34 @@ export class Engine {
       }
       a.report = { state, summary, at: nowIso() }
       a.question = question
-      t.latest_report = { ...a.report, ...(question != null ? { question } : {}) }
+      t.latest_report = { ...a.report, evidence, author: a.member, ...(question != null ? { question } : {}) }
       t.updated_at = nowIso()
       if (state === 'dropped') {
         a.state = 'ended'; a.endedAt = nowIso()
         t.ended = { at: nowIso(), outcome: 'dropped', reason: summary }
       }
       // Commit the report, activity and any notification together, including on process restart.
-      await tx.query('INSERT INTO events (project_id,kind,payload) VALUES ($1,$2,$3)',
-        [projectId,'report.recorded',JSON.stringify({ticketId,state,progress,actor:a.member,assignmentId:a.id,summary:summary.slice(0,2000)})])
+      await tx.query('INSERT INTO events (project_id,kind,payload) VALUES ($1,$2,$3)', [
+        projectId,
+        'report.recorded',
+        JSON.stringify({
+          ticketId,
+          state,
+          progress,
+          evidence,
+          actor: a.member,
+          assignmentId: a.id,
+          summary: summary.slice(0, 2000),
+        }),
+      ])
       const attention = question != null || state === 'blocked' || state === 'failed'
       if (attention) await this.queueReply(tx, projectId, ticketId, 'attention', t.channels[0]?.thread ?? '', question ?? `工单受阻：${summary}`)
-      if (attention || state === 'ready') await this.enqueueEffect(tx, projectId, 'relay', `report:${ticketId}:${a.report.at}`,
-        { target: 'router', router:t.mandate.router, report: { ticketId, state, summary, question } })
+      if (attention || state === 'ready')
+        await this.enqueueEffect(tx, projectId, 'relay', `report:${ticketId}:${a.report.at}`, {
+          target: 'router',
+          router: t.mandate.router,
+          report: { ticketId, state, summary, question, evidence, reportAt: a.report.at },
+        })
       return null
     })
   }
@@ -509,7 +1117,7 @@ export class Engine {
   private async reassign(projectId: string, ticketId: string, from?: string, to?: string) {
     return this.mutateTicket(projectId, ticketId, async (t, tx) => {
       const current = t.assignments.at(-1)
-      if (t.ended || !current || current.state === 'ended') return '没有可重新分派的工单'
+      if (t.mandate.kind || t.ended || !current || current.state === 'ended') return '没有可重新分派的工单'
       if (from && current.agentId !== from) return '当前派工不属于你'
       const name = await this.pickMember(tx, projectId, to ?? null)
       if (!name) return '没有可指派的 Worker'
@@ -535,15 +1143,32 @@ export class Engine {
   }
 
   /** A clarification or request for revision returns to the same worker. */
-  async personAnswer(projectId: string, ticketId: string, text: string) {
+  async personAnswer(projectId: string, ticketId: string, text: string, router?: string, reportAt?: string) {
     return this.mutateTicket(projectId, ticketId, async (t, tx) => {
+      if (
+        router &&
+        (t.mandate.router !== router || t.mandate.kind || !t.latest_report || t.latest_report.at !== reportAt)
+      )
+        return '仅负责总工可以退回当前执行报告，请刷新'
+      if (t.mandate.kind) {
+        if (t.ended) return '目标已结束'
+        t.latest_report = null
+        t.updated_at = nowIso()
+        t.inputs.push({ id: shortId('in'), text, person: true })
+        await tx.query("INSERT INTO events(project_id,kind,payload) VALUES ($1,'ticket.answer',$2)", [
+          projectId,
+          JSON.stringify({ ticketId, summary: text.slice(0, 2000) }),
+        ])
+        await this.alert(tx, t, '人类补充要求或退回目标：' + text)
+        return null
+      }
       const a = t.assignments.at(-1)
       if (t.ended || !a || a.state === 'ended') return '当前工单已结束'
       if (!(await tx.query("SELECT 1 FROM agents WHERE project_id=$1 AND id=$2 AND status='active'", [projectId,a.agentId])).rowCount)
         return '当前执行者已停用，请先重新派工'
       const inputId = shortId('in')
       await tx.query("INSERT INTO events(project_id,kind,payload) VALUES ($1,'ticket.answer',$2)",[projectId,JSON.stringify({ticketId,summary:text.slice(0,2000)})])
-      t.inputs.push({id:inputId, text, person:true, deliveredAt:nowIso()})
+      t.inputs.push({ id: inputId, text, person: !router, deliveredAt: nowIso() })
       a.question = undefined
       t.latest_report = null
       t.updated_at = nowIso()
@@ -552,19 +1177,50 @@ export class Engine {
     })
   }
 
-  async personStop(projectId: string, ticketId: string, reason: string) {
-    return this.closeTicket(projectId, ticketId, 'stopped', 'person', reason)
+  async personStop(projectId: string, ticketId: string, reason: string, router?: string) {
+    return this.closeTicket(projectId, ticketId, 'stopped', router || 'person', reason, undefined, router)
   }
 
-  async approve(projectId: string, ticketId: string, by: string, reportAt: string) {
-    return this.closeTicket(projectId, ticketId, 'approved', by, '人工验收通过', reportAt)
+  async approve(
+    projectId: string,
+    ticketId: string,
+    by: string,
+    reportAt: string,
+    router?: string,
+    reason?: string,
+  ) {
+    return this.closeTicket(
+      projectId,
+      ticketId,
+      'approved',
+      by,
+      router ? '总工验收通过 · ' + reason : '人工验收通过',
+      reportAt,
+      router,
+    )
   }
 
-  private async closeTicket(projectId: string, ticketId: string, outcome: string, by: string, reason: string, reportAt?: string) {
+  private async closeTicket(
+    projectId: string,
+    ticketId: string,
+    outcome: string,
+    by: string,
+    reason: string,
+    reportAt?: string,
+    router?: string,
+  ) {
     return this.mutateTicket(projectId, ticketId, async (t, tx) => {
-      if (t.ended) return '工单已结束'
-      if (outcome==='stopped') {
-        const children=await tx.query("SELECT * FROM tickets WHERE project_id=$1 AND mandate->>'parentId'=$2 AND ended IS NULL FOR UPDATE",[projectId,ticketId])
+      if (t.ended || t.mandate.trashed) return '工单已结束'
+      if (router && (t.mandate.kind || t.mandate.router !== router || !t.assignments.length))
+        return '总工只能审批自己负责的执行单，总目标由人类验收'
+      if (outcome === 'stopped') {
+        const children = await tx.query(
+          `WITH RECURSIVE branch AS (
+          SELECT id FROM tickets WHERE project_id=$1 AND mandate->>'parentId'=$2
+          UNION SELECT t.id FROM tickets t JOIN branch b ON t.mandate->>'parentId'=b.id WHERE t.project_id=$1
+        ) SELECT * FROM tickets WHERE project_id=$1 AND id IN(SELECT id FROM branch) AND ended IS NULL ORDER BY id FOR UPDATE`,
+          [projectId, ticketId],
+        )
         for(const row of children.rows){
           const child=this.parseTicket(row)
           await this.noticeWorkers(tx,projectId,child.id,'上级工单撤回，请停止工作。')
@@ -581,6 +1237,7 @@ export class Engine {
         if (t.latest_report?.state !== 'ready' || reportAt !== t.latest_report.at) return '交付内容有变化，请刷新后再验收'
         await this.queueReply(tx, projectId, ticketId, 'result', t.channels[0]?.thread ?? '', t.latest_report.summary)
       }
+      if (t.mandate.kind) await this.alert(tx, t, reason)
       await this.noticeWorkers(tx, projectId, ticketId, reason)
       t.ended = { at: nowIso(), outcome, reason, by }
       t.updated_at = nowIso()
@@ -634,7 +1291,7 @@ export class Engine {
 
   /** 线程关闭（PR 合并/关闭）：跟随它的工单随之结束。 */
   async threadClosed(projectId: string, threadKey: string, outcome: string): Promise<void> {
-    await this.db.tx(async tx => {
+    await this.db.tx(async (tx) => {
       const th = await this.loadThread(tx, projectId, threadKey)
       if (th == null) return
       const tickets = await this.loadTickets(tx, projectId, th.state.subscriptions)
@@ -643,7 +1300,14 @@ export class Engine {
         const f = t.follows.find(x => x.thread === threadKey)
         if (f != null) f.closed = { at: nowIso(), outcome }
         const pending = t.follows.filter(x => x.closed == null)
-        if (pending.length === 0 && !t.mandate.judge && !await this.deliveryBlock(tx,t)) {
+        if (
+          f &&
+          pending.length === 0 &&
+          !t.mandate.kind &&
+          !t.mandate.strict &&
+          !t.mandate.judge &&
+          !(await this.deliveryBlock(tx, t))
+        ) {
           t.ended = { at: nowIso(), outcome, reason: '线程关闭' }
           t.updated_at = nowIso()
           for (const a of t.assignments) if (a.state !== 'ended') { a.state = 'ended'; a.endedAt = nowIso() }
@@ -845,9 +1509,13 @@ export class Engine {
        t.id])
   }
 
-  private async mutateTicket(projectId: string, ticketId: string,
-    fn: (t: TicketRow, tx: Tx) => string | null | Promise<string | null>): Promise<{ ok: boolean; error?: string }> {
-    const out = await this.db.tx(async tx => {
+  private async mutateTicket(
+    projectId: string,
+    ticketId: string,
+    fn: (t: TicketRow, tx: Tx) => string | null | Promise<string | null>,
+  ): Promise<{ ok: boolean; error?: string }> {
+    const out = await this.db.tx(async (tx) => {
+      await lockTree(tx, projectId)
       const t = await this.loadTicket(tx, projectId, ticketId)
       if (t == null) return { ok: false as const, error: '工单不存在' }
       const err = await fn(t, tx)
@@ -904,9 +1572,10 @@ export class Engine {
   async listTickets(projectId: string): Promise<TicketRow[]> {
     const rows = await this.db.query(
       `SELECT id, project_id, title, created_at, updated_at, ended, mandate, channels, follows, inputs, assignments, delivery, latest_report
-       FROM tickets WHERE project_id = $1 AND (ended IS NULL OR
-         id IN (SELECT id FROM tickets WHERE project_id=$1 AND ended IS NOT NULL ORDER BY updated_at DESC LIMIT 200))
-         ORDER BY created_at DESC`, [projectId])
+       FROM tickets WHERE project_id = $1 AND NOT(mandate ? 'trashed')
+         ORDER BY created_at DESC`,
+      [projectId],
+    )
     return rows.map(r => this.parseTicket(r))
   }
 
