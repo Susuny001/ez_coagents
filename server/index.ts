@@ -119,7 +119,9 @@ export async function main(): Promise<void> {
   app.get('/web/:file', async ctx => {
     const file = ctx.params.file
     const type = file.endsWith('.css') ? 'text/css; charset=utf-8'
-      : file.endsWith('.js') ? 'text/javascript; charset=utf-8' : 'text/html; charset=utf-8'
+      : file.endsWith('.js') ? 'text/javascript; charset=utf-8'
+        : file.endsWith('.svg') ? 'image/svg+xml'
+          : file.endsWith('.png') ? 'image/png' : 'text/html; charset=utf-8'
     serveFile(ctx, webRoot, file, type)
   })
   app.get('/healthz', async ctx => ctx.json({ ok: true }))
