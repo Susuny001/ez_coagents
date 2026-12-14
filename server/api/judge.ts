@@ -1,3 +1,6 @@
+import { digest } from '../engine/feedback.js'
+import { reviewIndex } from '../engine/schedules.js'
+import { verifiedJudge } from './judge-identity.js'
 import { scoreSummary } from '../engine/work.js'
 import { randomBytes } from 'node:crypto'
 import type { Resolve } from './collab.js'
@@ -18,25 +21,34 @@ export function registerJudge(app: App, db: Db, resolve: Resolve, base: string) 
     const a = await resolve(ctx)
     if (!a) return
     const [config] = await db.query(
-      `SELECT mode,checks,generation,last_seen,auto_push,token_hash IS NOT NULL AS connected
+      `SELECT mode,checks,generation,last_seen,auto_push,github_runner,github_seen,token_hash IS NOT NULL AS connected
    FROM review_profiles WHERE project_id=$1`,
       [a.projectId],
     )
-    const runs = await db.query<{ checks: { status: string }[] }>(
+    const runs = await db.query<{ checks: Parameters<typeof digest>[0][] }>(
       `SELECT r.*,
     (SELECT jsonb_agg(jsonb_build_object('id',c.id,'title',c.title,'question',c.question,
       'threshold',c.threshold,'status',c.status,'results',c.results,'finishedAt',c.finished_at) ORDER BY position)
       FROM review_checks c WHERE c.run_id=r.id) AS checks,
-    ARRAY(SELECT ticket_id FROM review_links WHERE run_id=r.id) AS tickets
-    FROM review_runs r WHERE project_id=$1 AND ($2::text IS NULL OR r.id::text=$2)
-      ORDER BY created_at DESC LIMIT 30`,
+    ARRAY(SELECT ticket_id FROM review_links WHERE run_id=r.id) AS tickets,
+    (SELECT jsonb_agg(jsonb_build_object('name',t.name,'role',t.role,'read',t.seen) ORDER BY t.role,t.name)
+      FROM (SELECT a.id,a.name,a.role,bool_and(m.read_at IS NOT NULL) AS seen FROM agent_messages m
+       JOIN agents a ON a.id=m.agent_id AND m.project_id=a.project_id WHERE m.project_id=r.project_id AND m.kind='notice'
+        AND m.payload->>'runId'=r.id::text GROUP BY a.id) t) AS recipients
+    FROM review_runs r WHERE project_id=$1 AND ($2::text IS NULL OR r.id::text=$2 OR r.revision=$2)
+      ORDER BY created_at DESC LIMIT CASE WHEN $2::text IS NULL THEN 30 ELSE 1 END`,
       [a.projectId, ctx.query.get('id')],
     )
     ctx.json({
       ok: true,
       scores: config?.mode === 'flatbread' ? await scoreSummary(db, a.projectId) : [],
       config: config ?? null,
-      jobs: runs.map((r) => ({ ...r, status: aggregate(r.checks) })),
+      index: config && !ctx.query.get('id') ? await reviewIndex(db, a.projectId) : [],
+      jobs: runs.map((r) => ({
+        ...r,
+        status: aggregate(r.checks),
+        checks: ctx.query.get('compact') === '1' ? r.checks.map(digest) : r.checks,
+      })),
     })
   })
   app.post(base + '/judge', async (ctx) => {
@@ -51,6 +63,7 @@ export function registerJudge(app: App, db: Db, resolve: Resolve, base: string) 
       revision,
       ticketId,
       a.role === 'router' ? 'router' : a.role === 'worker' ? 'worker' : 'human',
+      a.id,
     )
     ctx.json(result, result.ok ? 200 : 400)
   })
@@ -92,7 +105,14 @@ export function registerJudge(app: App, db: Db, resolve: Resolve, base: string) 
     const a = await resolve(ctx)
     if (!a) return
     if (!a.owner) return ctx.json({ error: '仅项目负责人可配置审查' }, 403)
-    const b = readBody<{ q3?: number; q4?: number; autoPush?: boolean; rotate?: boolean; items?: string[] }>(ctx)
+    const b = readBody<{
+      q3?: number
+      q4?: number
+      autoPush?: boolean
+      githubRunner?: boolean
+      rotate?: boolean
+      items?: string[]
+    }>(ctx)
     const result = await db.tx(async (tx) => {
       await tx.query('SELECT id FROM projects WHERE id=$1 FOR UPDATE', [a.projectId])
       const p = (await tx.query('SELECT mode FROM review_profiles WHERE project_id=$1 FOR UPDATE', [a.projectId]))
@@ -101,7 +121,8 @@ export function registerJudge(app: App, db: Db, resolve: Resolve, base: string) 
       if (p?.mode === 'flatbread') {
         if (
           ![b.q3, b.q4].every((n) => Number.isFinite(n) && Number(n) > 0 && Number(n) <= 100000) ||
-          typeof b.autoPush !== 'boolean'
+          typeof b.autoPush !== 'boolean' ||
+          (b.githubRunner !== undefined && typeof b.githubRunner !== 'boolean')
         )
           return null
         checks = algorithmChecks(b.q3!, b.q4!)
@@ -121,9 +142,10 @@ export function registerJudge(app: App, db: Db, resolve: Resolve, base: string) 
      ON CONFLICT(project_id) DO UPDATE SET checks=excluded.checks,
        generation=review_profiles.generation+CASE WHEN review_profiles.checks=excluded.checks THEN 0 ELSE 1 END,
        auto_push=review_profiles.mode='flatbread' AND $3::boolean,
+       github_runner=review_profiles.mode='flatbread' AND COALESCE($5::boolean,review_profiles.github_runner),
        token_hash=COALESCE($4,review_profiles.token_hash),
        last_seen=CASE WHEN $4 IS NOT NULL THEN NULL ELSE review_profiles.last_seen END`,
-        [a.projectId, JSON.stringify(checks), !!b.autoPush, token ? hashId(token) : null],
+        [a.projectId, JSON.stringify(checks), !!b.autoPush, token ? hashId(token) : null, b.githubRunner ?? null],
       )
       await tx.query('UPDATE projects SET version=version+1 WHERE id=$1', [a.projectId])
       return { ok: true, token }
@@ -159,19 +181,34 @@ export function registerJudge(app: App, db: Db, resolve: Resolve, base: string) 
   // Judge credentials are separate from agent identities and scoped to the one adapter.
   app.post('/api/v1/judge/:op', async (ctx) => {
     const token = String(ctx.req.headers.authorization || '').replace(/^Bearer /, '')
-    const [p] = await db.query(
-      `UPDATE review_profiles SET last_seen=now() WHERE mode='flatbread' AND token_hash=$1
-    RETURNING project_id,generation,seeds`,
-      [hashId(token)],
-    )
+    const hosted = await verifiedJudge(token)
+    const [p] = hosted
+      ? await db.query(
+          "UPDATE review_profiles SET github_seen=now() WHERE mode='flatbread' AND github_runner RETURNING project_id,generation,seeds",
+        )
+      : await db.query(
+          "UPDATE review_profiles SET last_seen=now() WHERE mode='flatbread' AND token_hash=$1 RETURNING project_id,generation,seeds",
+          [hashId(token)],
+        )
+    if (!p && hosted && ctx.params.op === 'probe') return ctx.json({ ok: true, pending: false })
     if (!p) return ctx.json({ error: '评测端凭证无效' }, 401)
     const pid = p.project_id
+    const eligible = `y.project_id=$1 AND y.generation=$2 AND x.question IN (3,4) AND (x.status='queued'
+       OR (x.status='running' AND x.claimed_at<now()-interval '1 hour')
+       OR (x.status='error' AND x.attempts<2 AND x.finished_at<now()-interval '15 minutes'))`
+    if (ctx.params.op === 'probe') {
+      const [check] = await db.query(
+        `SELECT EXISTS(SELECT 1 FROM review_checks x JOIN review_runs y ON y.id=x.run_id
+        WHERE ${eligible}) AS pending`,
+        [pid, p.generation],
+      )
+      return ctx.json({ ok: true, pending: check.pending })
+    }
     if (ctx.params.op === 'claim') {
       const [job] = await db.query(
-        `UPDATE review_checks c SET status='running',claim=gen_random_uuid(),claimed_at=now()
+        `UPDATE review_checks c SET status='running',attempts=c.attempts+1,finished_at=NULL,claim=gen_random_uuid(),claimed_at=now()
      FROM review_runs r WHERE c.run_id=r.id AND c.id=(SELECT x.id FROM review_checks x JOIN review_runs y ON y.id=x.run_id
-       WHERE y.project_id=$1 AND y.generation=$2 AND x.question IN (3,4) AND (x.status='queued' OR
-        (x.status='running' AND claimed_at<now()-interval '1 hour')) ORDER BY y.created_at,x.position LIMIT 1 FOR UPDATE OF x SKIP LOCKED)
+       WHERE ${eligible} ORDER BY y.created_at,x.position LIMIT 1 FOR UPDATE OF x SKIP LOCKED)
      RETURNING c.id,c.claim,c.question,r.revision`,
         [pid, p.generation],
       )

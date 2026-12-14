@@ -35,6 +35,7 @@ function runView(job, config, project, stamp, primary) {
    ${job.delivered_at ? '<b class="rv-status rv-passed">已交付</b>' : !active ? '<b>规则已更新</b>' : badge(job.status)}</div>
   <p class="sub">${e(job.author)} · ${stamp(job.created_at)} · 规则 v${job.generation}${job.tickets.length ? ' · ' + job.tickets.map(e).join('、') : ''}</p>
   <code>${e(job.revision)}</code>
+  <p class="sub">结果通知 · ${(job.recipients || []).map((m) => e(m.name) + (m.read ? '（已读）' : '（未读）')).join('、') || '尚未发送'}${!job.recipients?.some((m) => m.role === 'worker') && active ? ' · 执行者可用 review 加完整 SHA 和工单号订阅' : ''}</p>
   <div class="rv-checks">${job.checks.map((c) => checkView(c, project.owner, active)).join('')}</div>
   <footer class="between">${
     job.delivered_at
@@ -56,6 +57,7 @@ function settings(config, owner) {
     auto
       ? `<div class="rv-fields">${config.checks.map((c) => `<label>${e(c.title)} · 每枚上限（秒）<input type="number" min="0.01" max="100000" step="any" name="q${c.question}" required value="${Number(c.threshold)}"></label>`).join('')}</div>
    <label class="judgeCheck"><input name="autoPush" type="checkbox" ${config.auto_push ? 'checked' : ''}>收到已绑定仓库的分支推送时自动送审</label>
+   <label class="judgeCheck"><input name="githubRunner" type="checkbox" ${config.github_runner ? 'checked' : ''}>允许 ez_coagents 主分支的 GitHub Actions 定时领取，约每 10 分钟检查一次</label>
    <p class="sub">每问使用各自的十个固定种子。重置密钥不会更换种子。<a class="inline" href="${optionsLink}" target="_blank" rel="noopener noreferrer">评测端安装说明 ↗</a></p>`
       : `<label>人工审查清单 · 每行一项<textarea maxlength="2265" name="items" required rows="4" placeholder="核对回归测试记录&#10;复核发布说明">${e(config?.checks.map((c) => c.title).join('\n') || '')}</textarea></label>`
   }
@@ -92,11 +94,43 @@ export async function reviewPane({ project, call, data, params, stamp }, poll = 
   const pane = $('judgePane')
   if (!pane || (poll && pane.dataset.saving)) return
   const run = ++sequence
-  const { config, jobs, scores = [] } = await call('judge')
+  const { config, jobs, scores = [], index = [] } = await call('judge')
   if (run !== sequence || !pane.isConnected) return
   const auto = config?.mode === 'flatbread'
-  const presence = config?.last_seen ? '评测端最近连接 ' + stamp(config.last_seen) : '评测端尚未连接，任务将排队。'
-  const fingerprint = JSON.stringify([config?.generation, config?.connected, config?.auto_push])
+  const connection = (name, seen, minutes) => {
+    const live = seen && Date.now() - Date.parse(seen) < minutes * 60000
+    return `<span class="${live ? 'green' : 'amber'}">${name} · ${!seen ? '尚未连接' : (live ? '最近连接 ' : '连接超时，上次 ') + stamp(seen)}</span>`
+  }
+  const presence =
+    [
+      config?.github_runner && connection('GitHub Actions', config.github_seen, 90),
+      config?.connected && connection('独立评测机', config.last_seen, 60),
+    ]
+      .filter(Boolean)
+      .join('　') || '<span class="amber">未启用评测端，请在「管理审查规则」中启用。</span>'
+  const count = (status) => index.filter((c) => c.status === status).length
+  const plans = data.schedules.filter((s) => s.enabled && s.question)
+  const health = `<div class="rv-health">
+    <div class="between"><b>自动审查 · ${config?.auto_push ? '推送后送审' : '手动送审'}</b>
+     <a class="inline" href="?tab=tickets&filter=cycle">循环工单 ${icon('chevron')}</a></div>
+    <div class="rv-counts">${[
+      ['已测', count('passed') + count('failed')],
+      ['排队', count('queued')],
+      ['运行中', count('running')],
+      ['异常', count('error')],
+    ]
+      .map(([title, n]) => `<span>${title} <b>${n}</b></span>`)
+      .join('')}</div>
+    <div>${presence}
+    ${config?.github_runner ? '<a class="inline" href="https://github.com/Susuny001/ez_coagents/actions/workflows/flatbread-judge.yml" target="_blank" rel="noopener noreferrer">查看自动运行 ↗</a>' : ''}</div>
+    ${plans.length ? plans.map((p) => `<div class="between"><span>第${p.question}问 · 每 ${p.hours} 小时查漏 · ${e(p.router)}</span><small>${!p.available ? '总工不可用' : data.settings.paused ? '已暂停' : '下次 ' + stamp(p.next_at)}</small></div>`).join('') : '<small>未启用漏审提醒。可在循环工单设置负责总工和周期。</small>'}
+    </div>`
+  const fingerprint = JSON.stringify([
+    config?.generation,
+    config?.connected,
+    config?.auto_push,
+    config?.github_runner,
+  ])
   const current = jobs.filter((j) => j.generation === config?.generation)
   const latest = current[0]
   const prior = jobs.filter((j) => j !== latest)
@@ -130,7 +164,7 @@ export async function reviewPane({ project, call, data, params, stamp }, poll = 
       auto
         ? `<p>Susuny001/Unknown_Project · 送审后自动检查第三问和第四问，两项必须全部通过。</p>
      <div class="rv-fields">${config.checks.map((c) => `<div class="rv-rule"><b>${e(c.title)}</b><span>固定 10 局 · 每枚 &lt; ${Number(c.threshold)} 秒</span></div>`).join('')}</div>
-     <p class="sub" id="judgePresence">${presence}</p>`
+     <div id="judgePresence"></div>`
         : config
           ? `<p>由项目负责人逐项确认，所有检查通过后再交付。</p><ol>${config.checks.map((c) => `<li>${e(c.title)}</li>`).join('')}</ol>`
           : '<p>请由项目负责人为这个项目单独设置审查清单。日常工单仍可正常验收。</p>'
@@ -162,7 +196,13 @@ export async function reviewPane({ project, call, data, params, stamp }, poll = 
           const r = await call(
             'judge-config',
             auto
-              ? { q3: Number(form.get('q3')), q4: Number(form.get('q4')), autoPush: form.has('autoPush'), rotate }
+              ? {
+                  q3: Number(form.get('q3')),
+                  q4: Number(form.get('q4')),
+                  autoPush: form.has('autoPush'),
+                  githubRunner: form.has('githubRunner'),
+                  rotate,
+                }
               : {
                   items: String(form.get('items'))
                     .split('\n')
@@ -225,7 +265,7 @@ export async function reviewPane({ project, call, data, params, stamp }, poll = 
       }
     }
   }
-  if ($('judgePresence')) $('judgePresence').textContent = presence
+  if ($('judgePresence')) $('judgePresence').innerHTML = health
   if (pane.results !== results || !update) {
     const keys = new Set([...pane.querySelectorAll('[data-history][open]')].map((el) => el.dataset.history))
     $('jobResults').innerHTML = results

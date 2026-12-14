@@ -1,3 +1,4 @@
+import { runSchedules } from './engine/schedules.js'
 import { announceInstructions } from './api/instructions.js'
 import {provisionReview} from './engine/review.js'
 /**
@@ -147,6 +148,7 @@ export async function main(): Promise<void> {
     if (passRunning) return
     passRunning = true
     try {
+      await runSchedules(db,engine).catch(err=>console.error('[schedules]',err.message))
       const all = await db.query(`SELECT id FROM projects`)
       for (const p of all as Array<Record<string, unknown>>) {
         const pid = String(p.id)

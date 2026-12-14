@@ -830,3 +830,34 @@ progress {
   padding: 18px;
   margin: 14px 0;
 }
+
+.cycle-item {
+  margin-top: 18px;
+  padding-top: 20px;
+  border-top: 1px solid #e3e8f5;
+  overflow-wrap: anywhere;
+}
+.cycle-item p {
+  margin: 9px 0;
+  color: #455577;
+}
+.cycle-note {
+  margin: 12px 0;
+  padding: 12px 14px;
+  background: #f5f7fc;
+  border-radius: 10px;
+  line-height: 1.65;
+}
+.cycle-note small {
+  color: #495988;
+  margin-right: 10px;
+}
+.cycle-item .row {
+  flex-wrap: wrap;
+}
+#cycleFields {
+  margin-top: 10px;
+}
+#cycleFields label {
+  margin: 0;
+}

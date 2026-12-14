@@ -1,3 +1,4 @@
+import { follow } from './feedback.js'
 import {
   lockTree,
   stageBlock,
@@ -231,6 +232,7 @@ export class Engine {
       question?: number
       strict?: boolean
     },
+    openingNotice?: string,
   ) {
     const trigIds = input.triggerIds
     const triggerRows = trigIds.length > 0
@@ -341,9 +343,9 @@ export class Engine {
         await this.alert(
           tx,
           t,
-          plan === 'goal'
+          openingNotice ?? (plan === 'goal'
             ? '总目标已交给你，使用 ticket 查看要求并拆出可执行工单。'
-            : '阶段门槛已登记，不生成执行派工。',
+            : '阶段门槛已登记，不生成执行派工。'),
         )
       await this.queueReply(
         tx,
@@ -394,6 +396,7 @@ export class Engine {
       question?: number
       strict?: boolean
     },
+    schedule?: { tx: Tx; notice: string },
   ) {
     const title=String(b.title??'').trim(), scope=String(b.scope??'').trim(), member=String(b.member??'').trim()
     const key=String(b.requestId??'').trim(),parentId=String(b.parentId??'').trim()
@@ -425,7 +428,7 @@ export class Engine {
       String(b.judge === true),
       ...(plan || b.strict ? [String(plan), String(b.target), String(b.question), String(b.strict === true)] : []),
     )
-    const result = await this.db.tx(async (tx) => {
+    const issue = async (tx: Tx) => {
       await tx.query('SELECT pg_advisory_xact_lock(hashtext($1))',[pid+who+key])
       const prior=(await tx.query('SELECT * FROM dispatch_receipts WHERE project_id=$1 AND actor=$2 AND request_id=$3',[pid,who,key])).rows[0]
       if(prior) return prior.fingerprint===fingerprint?{...(prior.result as object),ok:true,replayed:true}:reject('此请求键已用于另一项任务')
@@ -509,6 +512,7 @@ export class Engine {
           question: b.target ? b.question : undefined,
           strict: b.strict === true || !!parent?.mandate.strict || !!parent?.mandate.kind,
         },
+        schedule?.notice,
       )
       if(!r.ok)throw new Error(r.error)
       if (parent) {
@@ -524,7 +528,9 @@ export class Engine {
       const receipt={...r,triggerId,threadId,requestId:key}
       await tx.query('INSERT INTO dispatch_receipts(project_id,actor,request_id,fingerprint,result) VALUES ($1,$2,$3,$4,$5)',[pid,who,key,fingerprint,JSON.stringify(receipt)])
       return receipt
-    })
+    }
+    if (schedule) return issue(schedule.tx)
+    const result = await this.db.tx(issue)
     if(result.ok)this.events.afterWrite(pid)
     return result
   }
@@ -834,6 +840,8 @@ export class Engine {
           )
         }
         if (action === 'trash') {
+          if (t.mandate.kind === 'goal')
+            await tx.query('UPDATE ticket_schedules SET enabled=false WHERE project_id=$1 AND ticket_id=$2',[pid,t.id])
           t.mandate.trashed = { by: who.name, at, batch }
           t.ended ??= { at, outcome: 'stopped', by: who.name, reason: '人类删除，原派工已停止' }
         } else if (action === 'restore') {
@@ -879,6 +887,9 @@ export class Engine {
           if (t.mandate.router !== b.router && t.mandate.kind && t.latest_report?.state === 'ready')
             t.latest_report = null
           if (t.mandate.router !== b.router) await this.alert(tx, t, '已交接给 ' + b.router + '，请停止调度。')
+          if (t.mandate.kind === 'goal') await tx.query(
+            "UPDATE ticket_schedules s SET router_id=a.id FROM agents a WHERE a.project_id=$1 AND a.name=$3 AND a.role='router' AND a.status='active' AND s.project_id=$1 AND s.ticket_id=$2",
+            [pid,t.id,b.router])
           t.mandate.router = b.router
           await tx.query(
             `UPDATE agent_messages SET payload=payload||jsonb_build_object('router',$3::text)
@@ -1028,6 +1039,8 @@ export class Engine {
         if(!Number.isInteger(progress)||progress<0||progress>100)return '进度应为 0 到 100 的整数'
         t.mandate.progress=progress
       }
+      const submitted = evidence?.revision ?? (algorithm && [summary,evidence?.evidence].join(' ').match(/\b[a-f0-9]{40}\b/)?.[0])
+      if (submitted) await follow(tx,projectId,agentId,submitted,ticketId)
       a.report = { state, summary, at: nowIso() }
       a.question = question
       t.latest_report = { ...a.report, evidence, author: a.member, ...(question != null ? { question } : {}) }
@@ -1239,6 +1252,8 @@ export class Engine {
       }
       if (t.mandate.kind) await this.alert(tx, t, reason)
       await this.noticeWorkers(tx, projectId, ticketId, reason)
+      if (outcome==='stopped' && t.mandate.kind==='goal')
+        await tx.query('UPDATE ticket_schedules SET enabled=false WHERE project_id=$1 AND ticket_id=$2',[projectId,ticketId])
       t.ended = { at: nowIso(), outcome, reason, by }
       t.updated_at = nowIso()
       for (const a of t.assignments) if (a.state !== 'ended') { a.state = 'ended'; a.endedAt = nowIso() }

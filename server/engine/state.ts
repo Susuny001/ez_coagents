@@ -1,3 +1,4 @@
+import { scheduleList } from './schedules.js'
 /**
  * 状态序列化：把 Neon 中的领域状态渲染成 Nexus 工作台的两个契约
  * （workbench.ts 的 StateBody 与 wb-superagent.ts 的 SaState）。
@@ -111,7 +112,7 @@ export class StateView {
 
   /** GET /__dsh_a2a/superagent 响应体（SaState）。 */
   async saState(projectId: string): Promise<Record<string, unknown>> {
-    const [projRows, tickets, threads, decisions, triggers, members, agents, hooks, profile] = await Promise.all([
+    const [projRows, tickets, threads, decisions, triggers, members, agents, hooks, profile, schedules] = await Promise.all([
       this.db.query(`SELECT settings FROM projects WHERE id = $1`, [projectId]),
       this.engine.listTickets(projectId),
       this.db.query(
@@ -147,6 +148,7 @@ export class StateView {
         projectId,
       ]),
       this.db.query('SELECT mode FROM review_profiles WHERE project_id=$1', [projectId]),
+      this.db.query(scheduleList,[projectId]),
     ])
     const settings = ((projRows[0] as Record<string, unknown> | undefined)?.settings ?? {}) as Record<string, unknown>
     const memberRows = members as Array<Record<string, unknown>>
@@ -238,6 +240,7 @@ export class StateView {
 
     return {
       github: hooks[0] ?? null,
+      schedules,
       reviewMode: profile[0]?.mode,
       people: memberRows.filter((m) => m.kind === 'human').map((m) => String(m.display_name)),
       agents: agentRows.map((a) => ({

@@ -1,3 +1,5 @@
+import { feedback } from '../engine/feedback.js'
+import { patrol } from '../engine/schedules.js'
 import { deviceHash } from './pairing.js'
 import type { Evidence } from '../engine/types.js'
 import { scoreSummary } from '../engine/work.js'
@@ -137,11 +139,12 @@ export function registerAgentApi(app: App, deps: AgentApiDeps): void {
   app.get('/api/v1/agent/overview', async (ctx) => {
     const a = await guard(ctx)
     if (a == null) return
-    const [proj, members, tickets, hooks] = await Promise.all([
+    const [proj, members, tickets, hooks, reviews] = await Promise.all([
       db.query(`SELECT name, description, settings, (SELECT mode FROM review_profiles WHERE project_id=$1) AS mode FROM projects WHERE id = $1`, [a.projectId]),
       db.query<RosterEntry>(`SELECT m.kind, m.role, m.display_name, a.profile, a.last_seen_at, a.session_ended_at FROM members m LEFT JOIN agents a ON a.id=m.agent_id WHERE m.project_id = $1 AND NOT m.suspended`, [a.projectId]),
       engine.listTickets(a.projectId),
       db.query('SELECT repo FROM github_hooks WHERE project_id=$1', [a.projectId]),
+      feedback(db,a.projectId,a.agentId),
     ])
     const settings = ((proj[0] as Record<string, unknown>).settings ?? {}) as Record<string, unknown>
     ctx.json({
@@ -153,10 +156,12 @@ export function registerAgentApi(app: App, deps: AgentApiDeps): void {
       },
       you: { name: a.name, role: a.role },
       ...promptFor(a.role, members.find(m => m.display_name === a.name)?.profile ?? {}, settings, proj[0].mode, a.name),
+      reviews,
       handoff:
         a.role === 'router'
           ? {
               ...routerDuty(a.name, tickets, members),
+              patrol: await patrol(db,a.projectId,a.name),
               active: tickets
                 .filter((t) => !t.ended && t.mandate.router === a.name)
                 .map((t) => ({
@@ -213,7 +218,7 @@ export function registerAgentApi(app: App, deps: AgentApiDeps): void {
             : !t.mandate.kind && t.assignments.some((x) => x.agentId === a.agentId && x.state !== 'ended'),
         stage: engine.stageOf(t),
       })),
-      discipline: a.role === 'router' ? '先查 handoff.reviewQueue 和 needsHelp，核对派工负载，处理完再 watch --wait 60。'
+      discipline: a.role === 'router' ? '先查 reviews、handoff.patrol、reviewQueue 和 needsHelp，核对派工负载，处理完再 watch --wait 60。'
         : a.role === 'worker' ? '只接本人执行单，先 ack 再 ticket。ready 申请复核后继续接收退回和新安排。'
         : '只读观察。不得派工、执行、发言、审批或交付。',
     })
@@ -236,7 +241,9 @@ export function registerAgentApi(app: App, deps: AgentApiDeps): void {
     await effects.processDue()
     const rows = await db.query(
       `SELECT id, kind, payload, created_at FROM agent_messages WHERE agent_id = $1 AND read_at IS NULL
-        ORDER BY CASE WHEN kind IN ('candidate','assignment','dm','input','comment') THEN 0 ELSE 1 END, id LIMIT 50`,
+        ORDER BY CASE WHEN kind IN ('candidate','assignment','dm','input','comment') THEN 0
+          WHEN kind='notice' AND (payload ? 'runId' OR payload ? 'cycle') THEN 1 ELSE 2 END,
+          CASE WHEN kind='notice' AND (payload ? 'runId' OR payload ? 'cycle') THEN id END DESC, id LIMIT 50`,
       [a.agentId])
     const messages = (rows as Array<Record<string, unknown>>).map(m => ({
       id: Number(m.id), kind: String(m.kind), payload: m.payload, createdAt: isoOf(m.created_at),

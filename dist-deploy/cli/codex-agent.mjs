@@ -13,7 +13,7 @@
  *   trace 工单ID tool|llm --ms 实际毫秒数 [--failed] -- 可公开摘要
  *   ticket-create --member 名 --title 标题 --scope 范围 --request-id 键 [--parent 工单ID] [--judge]
  *   dm 名字 -- 正文    reply 消息ID -- 正文     messages [名字]     comment 工单ID -- 正文
- *   watch [--wait 秒]   recall 工单ID -- 原因   review 完整SHA [工单ID]   results [审查ID]   deliver 审查ID
+ *   watch [--wait 秒]   recall 工单ID -- 原因   review 完整SHA [工单ID]   results [审查ID或完整SHA] [--wait 秒]   deliver 审查ID
  *   instructions                             本人完整角色指令与版本
  *   status                                    身份/项目/纪律概览
  *   inbox [--wait 秒]                         收件箱（派工卡/输入/候选卡/通告）
@@ -48,7 +48,7 @@ import {
   readdirSync,
 } from 'node:fs'
 import { randomBytes } from 'node:crypto'
-const VERSION = '4.1.0'
+const VERSION = '4.2.0'
 
 function env(name, fallback) {
   const v = process.env[name]
@@ -76,9 +76,7 @@ function proxied(url, payload) {
     child.on('error', () => reject(new Error('代理模式需要安装 curl')))
     child.on('close', (code) => {
       if (code)
-        return reject(
-          new Error(`网络连接失败 (curl ${code})，请检查代理及允许访问的域名 ${new URL(url).hostname}`),
-        )
+        return reject(new Error(`网络连接失败 (curl ${code})，请检查代理及允许访问的域名 ${new URL(url).hostname}`))
       resolve({ status: Number(data.slice(-3)), text: data.slice(0, -4) })
     })
     child.stdin.end(`Authorization: Bearer ${token}\n`)
@@ -362,7 +360,7 @@ async function main() {
 汇总   goal-report 目标ID [--submit] --method 做法 --test 测试及结论 --evidence 路径 --next 下一步 [--run 审查ID] -- 摘要
 审批   approve 执行单ID --at 报告时间 -- 依据 | return 执行单ID --at 报告时间 -- 修改要求
 管理   edit 工单ID --title 标题 --scope 范围 | move 工单ID... --parent 新上级ID
-值守   watch --wait 60 或 listen [--wait 秒]。消息到达或超时后重查 status。总工 listen 最长等 60 秒，先清 handoff.reviewQueue、needsHelp，再查 workers 补位。获准交班才 exit --confirm-exit -- 交接摘要
+值守   watch --wait 60 或 listen [--wait 秒]。消息到达或超时后重查 status。总工 listen 最长等 60 秒，查 handoff.reviewQueue、needsHelp、patrol 循环工单与审查积压，再查 workers 补位。获准交班才 exit --confirm-exit -- 交接摘要
 派新单 ticket-create --member 执行者 --title 标题 --scope 范围 --request-id 唯一键 [--parent 工单ID] [--judge]
 接需求 decide 触发ID --kind accept --member 执行者 --title 标题 --scope 范围 [--judge]
 撤回   recall 工单ID -- 理由
@@ -374,7 +372,8 @@ async function main() {
 讨论   discussion 回看最近 50 条 | message -- 公开内容（不派工）
 私信   dm 名字 -- 正文 | messages [名字] | reply 消息ID -- 正文
 工单   comment 工单ID -- 正文 | comments 工单ID | reports 工单ID
-审查   review 完整提交SHA [工单ID] | results [审查ID] | deliver 审查ID
+审查   review 完整提交SHA [工单ID] | results [审查ID或完整SHA] [--wait 秒] | deliver 审查ID
+反馈   connect 和 status 自动返回 reviews。review 带工单号会订阅成绩，report --revision 完整SHA 也会订阅。\n巡检   results 的 index 列出当前全部检查，jobs 只含最近 30 条详情。总工每轮查 handoff.patrol，补审留证，已有结果不重复送审。
 其他   bind-thread | read | handback | state | heartbeat | exit，完整参数见文件头`)
       break
     case 'trace':
@@ -464,9 +463,24 @@ async function main() {
     case 'judge':
       out((await api('/agent/judge', { ticketId: positional[0], revision: positional[1] })).json)
       break
-    case 'results':
-      out((await api('/agent/judge' + (positional[0] ? '?id=' + encodeURIComponent(positional[0]) : ''))).json)
+    case 'results': {
+      const id = positional[0]
+      const wait = Number(opt('--wait') ?? 0)
+      if (!Number.isFinite(wait) || wait < 0 || wait > 300 || (wait && !id))
+        throw new Error('请用 results 审查ID或完整SHA --wait 秒，等待范围 0 到 300 秒')
+      const deadline = Date.now() + wait * 1000
+      while (true) {
+        const { json } = await api('/agent/judge' + (id ? '?id=' + encodeURIComponent(id) : '?compact=1'))
+        const pending =
+          id && (!json.jobs.length || json.jobs[0].checks.some((c) => ['running', 'queued'].includes(c.status)))
+        if (!pending || Date.now() >= deadline) {
+          out({ ...json, ...(id ? { pending: !!pending } : {}) })
+          break
+        }
+        await delay(Math.min(5000, deadline - Date.now()))
+      }
       break
+    }
     case 'reports':
       out((await api('/agent/reports?ticket=' + encodeURIComponent(positional[0] || ''))).json)
       break
@@ -474,9 +488,7 @@ async function main() {
       out((await api('/agent/discussion')).json)
       break
     case 'messages':
-      out(
-        (await api('/agent/messages' + (positional[0] ? '?peer=' + encodeURIComponent(positional[0]) : ''))).json,
-      )
+      out((await api('/agent/messages' + (positional[0] ? '?peer=' + encodeURIComponent(positional[0]) : ''))).json)
       break
     case 'comments':
       out((await api('/agent/messages?ticket=' + encodeURIComponent(positional[0]))).json)
@@ -513,14 +525,26 @@ async function main() {
         // A quiet inbox must not strand a Router while older work is waiting.
         if (inbox.patrolSeconds) {
           if (cmd === 'listen') deadline = Math.min(deadline, start + inbox.patrolSeconds * 1000)
-          inbox.next = '处理消息后用 status 查 handoff.reviewQueue、needsHelp、workers 和 pending，清理旧单、解除阻塞、补位，再继续值守。'
+          inbox.next =
+            '处理消息后用 status 查 handoff.reviewQueue、needsHelp、patrol 循环工单和审查、workers 和 pending，清理旧单、解除阻塞、补位，再继续值守。'
         }
         if (inbox.count || Date.now() >= deadline) {
           if (!inbox.count && inbox.patrolSeconds && (cmd === 'listen' || cmd === 'watch')) {
-            const { json: { handoff, settings, instructionsVersion } } = await api('/agent/overview')
+            const {
+              json: { handoff, settings, instructionsVersion, reviews },
+            } = await api('/agent/overview')
             if (handoff) {
-              const { reviewQueue, needsHelp, workers, pending } = handoff
-              inbox.patrol = { reviewQueue, needsHelp, workers, pending, settings, instructionsVersion }
+              const { reviewQueue, needsHelp, patrol, workers, pending } = handoff
+              inbox.patrol = {
+                reviewQueue,
+                needsHelp,
+                patrol,
+                workers,
+                pending,
+                settings,
+                instructionsVersion,
+                reviews,
+              }
             }
           }
           out(inbox)
@@ -557,7 +581,9 @@ async function main() {
       break
     }
     case 'instructions': {
-      const { json: { you, instructions, instructionsVersion } } = await api('/agent/overview')
+      const {
+        json: { you, instructions, instructionsVersion },
+      } = await api('/agent/overview')
       out({ you, instructions, instructionsVersion })
       break
     }

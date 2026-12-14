@@ -114,7 +114,11 @@ function frame() {
     </div>
     <dialog id="dispatch"></dialog><dialog id="modal"><form id="request">
       <div class="between"><h2>交给总工</h2><button class="ghost" aria-label="关闭" id="close" type="button">${icon('close')}</button></div>
-      <label>任务类型<select id="requestMode"><option value="goal">总目标 · 总工全程负责，人类最终验收</option><option value="request">普通需求 · 先评估，可派给执行者</option></select></label>
+      <label>任务类型<select id="requestMode"><option value="goal">总目标 · 总工全程负责，人类最终验收</option>${project.owner ? '<option value="cycle">定时循环 · 按周期提醒总工</option>' : ''}<option value="request">普通需求 · 先评估，可派给执行者</option></select></label>
+      <div class="rv-fields" id="cycleFields" hidden>
+        <label>每隔多少小时<input type="number" id="cycleHours" min="1" max="720" step="1" value="12" required></label>
+        <label>发单条件<select id="cycleCondition"></select></label>
+      </div>
       <label id="goalName">总目标标题<input id="goalTitle" maxlength="240" placeholder="留空使用描述首行"></label>
       <label>接收总工<select id="targetRouter"></select></label><p id="notice" class="sub"></p><label for="goal">希望团队完成什么？</label>
       <textarea id="goal" rows="6" required maxlength="12000" placeholder="描述任务范围、交付物和验收标准。例如：修复手机端导航，提交 PR 并附上测试结果。"></textarea>
@@ -146,23 +150,33 @@ function frame() {
     $('targetRouter').innerHTML = selected
       ? choices(routers(), selected.name)
       : '<option value="">尚未接入总工</option>'
-    $('requestMode').value = 'goal'
+    $('cycleCondition').innerHTML =
+      '<option value="">每轮都提醒</option>' +
+      (data.reviewMode === 'flatbread'
+        ? '<option value="3">第三问 · 仅漏审时</option><option value="4">第四问 · 仅漏审时</option>'
+        : '')
+    $('requestMode').value = ev.target.closest('[data-new-cycle]') ? 'cycle' : 'goal'
     $('request').dataset.key = crypto.randomUUID()
     $('requestMode').onchange = $('targetRouter').onchange = () => {
       const goal = $('requestMode').value === 'goal'
-      $('goalName').hidden = !goal
+      const cycle = $('requestMode').value === 'cycle'
+      $('cycleFields').hidden = !cycle
+      $('cycleHours').disabled = !cycle
+      $('goalName').hidden = !goal && !cycle
       $('goalCheck').hidden = !goal || !data.reviewMode
       const a = routers().find((a) => a.name === $('targetRouter').value)
-      $('notice').textContent = goal
-        ? !a
-          ? '请先接入一位总工，或选择普通需求排队。'
-          : data.settings.paused
-            ? '已暂停接单，请先在团队设置恢复接单。'
-            : '由 ' +
-              a.name +
-              ' 持有总目标。执行者只能认领单独派发的执行单。' +
-              (a.sessionEndedAt ? '总工会话已结束，需要重连。' : '')
-        : '总工将评估这条需求，可选择执行者接手。'
+      $('notice').textContent = cycle
+        ? '保存时先检查一次。未结单只在原单提醒，结单后下轮按条件新建。项目暂停期间不派单。'
+        : goal
+          ? !a
+            ? '请先接入一位总工，或选择普通需求排队。'
+            : data.settings.paused
+              ? '已暂停接单，请先在团队设置恢复接单。'
+              : '由 ' +
+                a.name +
+                ' 持有总目标。执行者只能认领单独派发的执行单。' +
+                (a.sessionEndedAt ? '总工会话已结束，需要重连。' : '')
+          : '总工将评估这条需求，可选择执行者接手。'
     }
     $('requestMode').onchange()
     $('error').hidden = true
@@ -173,7 +187,17 @@ function frame() {
     $('request'),
     async () => {
       const goal = $('requestMode').value === 'goal'
-      if (goal)
+      const cycle = $('requestMode').value === 'cycle'
+      if (cycle)
+        await call('schedule', {
+          title: $('goalTitle').value.trim() || $('goal').value.trim().split('\n')[0].slice(0, 120),
+          scope: $('goal').value,
+          hours: Number($('cycleHours').value),
+          router: $('targetRouter').value,
+          question: Number($('cycleCondition').value) || undefined,
+          requestId: $('request').dataset.key,
+        })
+      else if (goal)
         await call('ticket-create', {
           kind: 'goal',
           title: $('goalTitle').value.trim() || $('goal').value.trim().split('\n')[0].slice(0, 120),
@@ -186,7 +210,11 @@ function frame() {
       $('modal').close()
       $('request').reset()
       message(
-        goal ? '总目标已交给总工，可在「需求与工单」中展开。' : '需求已提交。在「需求与工单」中查看分派进度。',
+        cycle
+          ? '已保存，可在「需求与工单 → 循环工单」管理。'
+          : goal
+            ? '总目标已交给总工，可在「需求与工单」中展开。'
+            : '需求已提交。在「需求与工单」中查看分派进度。',
         true,
       )
       await refresh(true)
@@ -234,7 +262,7 @@ const online = (a) =>
 function person(a, detail = false) {
   const seen = online(a)
   return `<div class="person">${avatar(a.name, !!a.role)}<div class="summary"><b>${e(a.name)}</b><small>${roles[a.role] || '项目成员'} · ${e(a.profile?.title)}${detail && a.lastSeenAt ? ' · ' + stamp(a.lastSeenAt) : ''}</small></div>
-    ${a.role&&detail&&project.owner?more(agentLink+'&agent='+encodeURIComponent(a.id),'接续'):''}${a.name !== me.user.name ? more(contact(a.name), '私聊') : ''}${a.role ? `<small class="inline ${seen ? 'seen' : ''}" ${seen ? 'data-last-seen="' + e(a.lastSeenAt) + '"' : ''}><i class="dot"></i>${seen ? '最近活跃' : a.sessionEndedAt ? '会话结束，可重连' : a.lastSeenAt ? '未活跃' : '待连接'}</small>` : ''}</div>`
+    ${a.role && detail && project.owner ? more(agentLink + '&agent=' + encodeURIComponent(a.id), '接续') : ''}${a.name !== me.user.name ? more(contact(a.name), '私聊') : ''}${a.role ? `<small class="inline ${seen ? 'seen' : ''}" ${seen ? 'data-last-seen="' + e(a.lastSeenAt) + '"' : ''}><i class="dot"></i>${seen ? '最近活跃' : a.sessionEndedAt ? '会话结束，可重连' : a.lastSeenAt ? '未活跃' : '待连接'}</small>` : ''}</div>`
 }
 function repoLine() {
   return data.github
@@ -300,6 +328,25 @@ function overview() {
     </div>`
   )
 }
+function schedulePanel() {
+  return `<section class="card"><div class="between"><h2>循环工单</h2>
+  ${project.owner ? '<button class="primary" data-request data-new-cycle>新建循环工单</button>' : ''}</div>
+  <p class="sub">未结束的工单会提醒原总工。验收后，下轮按条件重新发单。暂停计划会保留工单。</p>
+  ${
+    data.schedules
+      .map(
+        (s) => `<article class="cycle-item">
+   <div class="between"><h3>${e(s.title)}</h3>${pill(!s.enabled ? '已暂停' : !s.available ? '总工不可用' : data.settings.paused ? '项目暂停' : '每 ' + s.hours + ' 小时', s.enabled && s.available ? 'blue' : 'gray')}</div>
+   <p>${e(s.router)} · ${s.question ? '第' + s.question + '问有漏审时提醒' : '每轮提醒'}${s.enabled ? ' · 下次 ' + stamp(s.next_at) : ''}</p>
+   <div class="cycle-note"><small>${s.last_at ? stamp(s.last_at) + ' 巡检' : '等待首次巡检'}</small> ${e(s.last_note || '')}</div>
+   <div class="row">${s.ticket_id && data.tickets.some((t) => t.id === s.ticket_id) ? btn(ticketLink({ id: s.ticket_id }), 'list', '查看工单') : ''}
+   ${s.question ? btn(link('judge'), 'review', '查看成绩') : ''}
+   ${project.owner ? `<button data-period="${s.id}">修改周期</button><button data-cycle="${s.id}">${s.enabled ? '暂停' : '恢复'}</button>` : ''}</div>
+  </article>`,
+      )
+      .join('') || '<p class="sub">尚无循环计划。项目负责人可在「交给总工」里选择「定时循环」。</p>'
+  }</section>`
+}
 function tickets() {
   const board = link('tickets') + '&view=board'
   if (tab === 'tickets' && params.get('view') === 'board')
@@ -319,6 +366,7 @@ function tickets() {
     active: '执行中',
     review: '待我处理',
     done: '已结束',
+    cycle: '循环工单 · ' + data.schedules.filter((s) => s.enabled).length,
     other: '未接单',
   }
   const unassigned = data.threads.filter(
@@ -365,7 +413,9 @@ function tickets() {
               `<a class="${key === filter ? 'active' : ''}" href="${link('tickets')}&filter=${key}">${label}</a>`,
           )
           .join('')}</div>`) +
-    `<div class="card panel">${rows || empty('list', '这里还没有工单', filter === 'all' ? '先提交一条需求，总工接单后会生成工单。' : '有新的进展时，会在这里显示。')}</div>`
+    (filter === 'cycle'
+      ? schedulePanel()
+      : `<div class="card panel">${rows || empty('list', '这里还没有工单', filter === 'all' ? '先提交一条需求，总工接单后会生成工单。' : '有新的进展时，会在这里显示。')}</div>`)
   )
 }
 function detail() {
@@ -443,7 +493,7 @@ function team() {
                 `<p><b>${e(a.name)}</b><br>上次连接　${stamp(a.sessionStartedAt) || '无记录'}<br>最近请求　${stamp(a.lastSeenAt) || '无记录'}<br>退出标记　${stamp(a.sessionEndedAt) || '无'}<br><small>${a.sessionEndedAt && Date.parse(a.lastSeenAt) > Date.parse(a.sessionEndedAt) ? '退出后仍有认证请求。请用 connect 恢复值守。' : a.sessionEndedAt ? '收到过结束会话请求，原身份仍保留。' : '无退出标记。若长期无请求，请检查原终端和网络。'}</small></p>`,
             )
             .join('')}
-          <p>换会话或本地记录丢失时，打开 ${more(agentLink,'接入 AI')}，为原总工点击「接续」。无需更改环境变量。终端本身关闭时，先恢复可执行命令的会话。</p>
+          <p>换会话或本地记录丢失时，打开 ${more(agentLink, '接入 AI')}，为原总工点击「接续」。无需更改环境变量。终端本身关闭时，先恢复可执行命令的会话。</p>
           <p>已经配对过的电脑可先用 profiles 查看名称，再用实际名称替换示例中的 Dot。</p>
           <pre>node /tmp/codex-agent.mjs profiles
 node /tmp/codex-agent.mjs doctor --as Dot
@@ -513,6 +563,7 @@ function activity() {
     'agent.session.ended': 'AI 会话结束',
     'trigger.received': '收到新消息',
     'eval.started': '提交给总工评估',
+    'ticket.cycle': '定时巡检提醒',
     'ticket.created': '已创建工单',
     'assignment.started': '执行者认领',
     'ticket.ended': '工单结束',
@@ -559,11 +610,7 @@ function help() {
         '点「交给总工」建立总目标。工单操作中按顺序添加里程碑，在当前阶段拆分执行单。误派的总单可转为总目标。项目负责人可选中最上层任务交接总工。',
         link('tickets'),
       ],
-      [
-        '查看问题和验收',
-        '回复执行者的问题或让它修改交付。核对提交、PR 和测试结果后再点验收通过。',
-        link('review'),
-      ],
+      ['查看问题和验收', '回复执行者的问题或让它修改交付。核对提交、PR 和测试结果后再点验收通过。', link('review')],
       [
         '给 AI 发指令',
         '私信仅你和对方可见。工单详情里的留言会通知执行者和总工，项目成员可见。运行中的 AI 用 listen 等待消息，收到后用 reply 回复。',
@@ -748,7 +795,11 @@ function settingsPanel() {
          <option value="role=worker">执行者 · Worker</option>
          <option value="role=observer">观察员 · Observer</option>
        </optgroup>
-       <optgroup label="已接入成员">${active().map(a => `<option value="member=${encodeURIComponent(a.name)}">${e(a.name)} · ${roles[a.role]}</option>`).join('')}</optgroup>
+       <optgroup label="已接入成员">${active()
+         .map(
+           (a) => `<option value="member=${encodeURIComponent(a.name)}">${e(a.name)} · ${roles[a.role]}</option>`,
+         )
+         .join('')}</optgroup>
      </select>
      <div class="row"><small id="guideVersion"></small><button id="copyGuide" class="primary" disabled>复制全文</button></div>
    </div>
@@ -834,7 +885,10 @@ function wireCollab() {
       await refresh(true)
     })
   if ($('guidePreview')) {
-    const panel = $('guidePreview'), select = $('guideTarget'), text = $('guideText'), copy = $('copyGuide')
+    const panel = $('guidePreview'),
+      select = $('guideTarget'),
+      text = $('guideText'),
+      copy = $('copyGuide')
     let request = 0
     const preview = async () => {
       const current = ++request
@@ -852,7 +906,9 @@ function wireCollab() {
         if (current === request) text.textContent = err.message
       }
     }
-    panel.ontoggle = () => { if (panel.open) preview() }
+    panel.ontoggle = () => {
+      if (panel.open) preview()
+    }
     select.onchange = preview
     copyButton(copy, text)
   }
@@ -907,6 +963,16 @@ function openDispatch(parentId) {
 }
 
 function wire() {
+  for (const b of document.querySelectorAll('[data-period],[data-cycle]'))
+    handle(b, async () => {
+      const s = data.schedules.find((x) => x.id === (b.dataset.period || b.dataset.cycle))
+      if (b.dataset.period) {
+        const hours = prompt('从现在起，每隔多少小时巡检一次？（1 至 720）', String(s.hours))
+        if (!hours) return
+        await call('schedule', { id: s.id, hours: Number(hours) })
+      } else await call('schedule', { id: s.id, enabled: !s.enabled })
+      await refresh(true)
+    })
   wireTree({ data, project, call, refresh, choices, routers, dispatchButton, openDispatch })
   wireCollab()
   if ($('return') && !history.state?.from) backLink($('return'), $('return').getAttribute('href'))

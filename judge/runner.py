@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 import types
+import urllib.error
 import urllib.request
 import urllib.parse
 import uuid
@@ -163,7 +164,15 @@ def main():
     parser.add_argument('--fetch', action='store_true', help='Fetch the trusted repository origin on each job')
     args = parser.parse_args()
     if args.probe:
-        pending = api('probe', {})['pending']
+        try:
+            pending = api('probe', {})['pending']
+        except urllib.error.HTTPError as error:
+            target = 'judge API' if error.url.endswith('/api/v1/judge/probe') else 'identity provider'
+            print(f'::error::{target} HTTP {error.code}. Check the deployed server version and OIDC configuration.')
+            return 1
+        except urllib.error.URLError:
+            print('::error::Cannot reach judge or identity provider. Check DNS, HTTPS and outbound access.')
+            return 1
         if os.getenv('GITHUB_OUTPUT'):
             with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
                 print('pending=' + str(pending).lower(), file=output)

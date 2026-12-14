@@ -1,3 +1,4 @@
+import { registerSchedules } from './schedules.js'
 import type { Db } from '../db.js'
 import type { App, Ctx } from './http.js'
 import type { Engine } from '../engine/engine.js'
@@ -39,6 +40,7 @@ export function registerCollab(app: App, db: Db, engine: Engine, resolve: Resolv
     ctx.json(result, result.ok ? 200 : 400)
   })
   if (base.startsWith('/__')) {
+    registerSchedules(app, db, engine, resolve, base)
     app.get(base + '/trash', async (ctx) => {
       const a = await resolve(ctx)
       if (!a) return

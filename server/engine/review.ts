@@ -1,3 +1,4 @@
+import { digest, follow } from './feedback.js'
 import { randomInt } from 'node:crypto'
 import type { Db, Tx } from '../db.js'
 
@@ -38,6 +39,8 @@ export async function submitReview(
   revision: string,
   ticketId?: string,
   source: 'human' | 'worker' | 'router' | 'webhook' = 'human',
+  agentId?: string,
+  ref?: string,
 ) {
   const webhook = source === 'webhook'
   if (typeof revision !== 'string' || !/^[0-9a-f]{40}$/.test(revision) || /^0+$/.test(revision))
@@ -88,6 +91,21 @@ export async function submitReview(
         [run.id],
       )
     }
+    // A branch may include exactly one complete ticket ID. Subscribe that assignee without
+    // changing the version the owner selected as the binding delivery gate.
+    const ids = webhook ? [...new Set(ref?.toLowerCase().match(/\bt-[0-9a-f]{12}\b/g))] : []
+    if (ids.length === 1) {
+      const [worker] = (
+        await tx.query<{ id: string; agent: string }>(
+          `SELECT t.id,t.assignments->-1->>'agentId' AS agent
+       FROM tickets t WHERE t.project_id=$1 AND t.id=$2 AND t.ended IS NULL AND NOT (t.mandate ? 'kind')
+       AND t.assignments->-1->>'state' IN ('pending','running')`,
+          [pid, 'T-' + ids[0].slice(2)],
+        )
+      ).rows
+      if (worker?.agent) await follow(tx, pid, worker.agent, revision, worker.id)
+    }
+    if (agentId && (source === 'worker' || source === 'router')) await follow(tx, pid, agentId, revision, ticketId)
     if (ticketId) {
       const updated = await tx.query(
         `INSERT INTO review_links(ticket_id,run_id) VALUES ($1,$2)
@@ -106,7 +124,21 @@ export async function submitReview(
       }
     }
     await tx.query('UPDATE projects SET version=version+1 WHERE id=$1', [pid])
-    return { ok: true, id: run.id, revision, replayed, checks: p.checks }
+    const checks = (
+      await tx.query<Parameters<typeof digest>[0]>(
+        'SELECT title,status,question,threshold,results,finished_at FROM review_checks WHERE run_id=$1 ORDER BY position',
+        [run.id],
+      )
+    ).rows.map(digest)
+    return {
+      ok: true,
+      id: run.id,
+      revision,
+      replayed,
+      checks: p.checks,
+      feedback: checks,
+      details: 'results ' + run.id,
+    }
   })
 }
 
@@ -118,10 +150,28 @@ export async function notifyReview(
   status: string,
   summary: string,
 ) {
-  const row = (await tx.query('SELECT revision FROM review_runs WHERE project_id=$1 AND id=$2', [pid, runId]))
-    .rows[0]
+  const row = (
+    await tx.query('SELECT revision,author FROM review_runs WHERE project_id=$1 AND id=$2', [pid, runId])
+  ).rows[0]
+  const checks = (
+    await tx.query<Parameters<typeof digest>[0]>(
+      'SELECT title,status,question,threshold,results,finished_at FROM review_checks WHERE run_id=$1 ORDER BY position',
+      [runId],
+    )
+  ).rows.map(digest)
   const payload = {
     runId,
+    checks,
+    author: row.author,
+    text:
+      String(row.revision).slice(0, 10) +
+      ' · ' +
+      String(title) +
+      ' · ' +
+      summary +
+      '。查 results ' +
+      runId +
+      ' 核对逐局结果。',
     revision: row.revision,
     status,
     summary: String(title) + ' · ' + summary,
@@ -134,10 +184,13 @@ export async function notifyReview(
   )
   await tx.query(
     `INSERT INTO agent_messages(project_id,agent_id,kind,payload)
-   SELECT a.project_id,a.id,'notice',$2 FROM agents a WHERE a.project_id=$1 AND a.status='active'
-   AND (a.role='router' OR EXISTS(SELECT 1 FROM review_links l JOIN tickets t ON l.ticket_id=t.id
-      WHERE l.run_id=$3 AND NOT (t.mandate ? 'kind') AND t.assignments->-1->>'state'<>'ended' AND a.name=t.assignments->-1->>'member'))`,
-    [pid, JSON.stringify(payload), runId],
+   SELECT a.project_id,a.id,'notice',$2::jsonb || jsonb_build_object('ticketId',w.ticket_id) FROM agents a
+   JOIN members m ON m.agent_id=a.id AND m.project_id=a.project_id AND NOT m.suspended
+   LEFT JOIN review_watchers w ON w.agent_id=a.id AND w.project_id=a.project_id AND w.revision=$4
+   WHERE a.project_id=$1 AND a.status='active'
+   AND (a.role='router' OR (a.role='worker' AND w.agent_id IS NOT NULL) OR EXISTS(SELECT 1 FROM review_links l JOIN tickets t ON l.ticket_id=t.id
+      WHERE l.run_id=$3 AND NOT (t.mandate ? 'kind') AND t.assignments->-1->>'state'<>'ended' AND a.id::text=t.assignments->-1->>'agentId'))`,
+    [pid, JSON.stringify(payload), runId, row.revision],
   )
   await tx.query('UPDATE projects SET version=version+1 WHERE id=$1', [pid])
 }

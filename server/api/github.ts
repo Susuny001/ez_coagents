@@ -107,7 +107,7 @@ export function registerGithubRoutes(app: App, deps: GithubDeps): void {
         if (r === 'stored') created++
       } else if (event === 'push') {
         if(repo.toLowerCase()===algorithmRepo && p.ref?.startsWith('refs/heads/') && p.after){
-          await submitReview(db,projectId,'GitHub · '+actor,p.after,undefined,'webhook')
+          await submitReview(db,projectId,'GitHub · '+actor,p.after,undefined,'webhook',undefined,p.ref)
         }
         const count = p.commits?.length ?? 0
         const r = await engine.receive(projectId, {

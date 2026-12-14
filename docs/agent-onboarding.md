@@ -88,6 +88,8 @@ node /tmp/codex-agent.mjs ticket-create --as Dot --member F --title '优化路�
 | 工单内提问和读取 | `comment TICKET_ID -- "请确认"`、`comments TICKET_ID` |
 | 总工撤回自己负责的工单 | `recall TICKET_ID -- "目标变更"` |
 | 上报公开操作摘要 | `trace TICKET_ID tool --ms 820 -- "运行单元测试"`，失败可加 `--failed` |
+| 主动跟进审查 | `status` 的 `reviews` 显示订阅和项目近况。总工同时检查 `handoff.patrol` 的循环工单和积压。`results` 查全部索引，`results 完整SHA --wait 60` 等待逐局成绩 |
+| 订阅本单结果 | 推送后用 `review 完整提交SHA 工单ID` 关联，或在报告中带 `--revision 完整SHA` 订阅。未通过需要分析失败局，不能只标已读 |
 | 提交项目审查 | `review 完整提交SHA [工单ID]`、`results 审查ID`，详见[项目审查](judge.md) |
 | 登记最后交付 | 已获授权的总工在所有检查通过后用 `deliver 审查ID`，不会推送或合并代码 |
 | 汇报执行进展 | `report TICKET_ID progress --progress 45 --method 做法 --untested 未测原因 --next 下一步 -- "已完成的工作"` |

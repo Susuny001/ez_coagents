@@ -300,3 +300,38 @@ CREATE UNIQUE INDEX IF NOT EXISTS agent_device_identity ON agents(token_hash) WH
 
 -- Update existing connected agents once per built-in instruction release.
 ALTER TABLE agents ADD COLUMN IF NOT EXISTS instructions_release text;
+
+-- Delivery automation is opt-in and independent of local runner credentials.
+ALTER TABLE review_profiles ADD COLUMN IF NOT EXISTS github_runner boolean NOT NULL DEFAULT false;
+ALTER TABLE review_profiles ADD COLUMN IF NOT EXISTS github_seen timestamptz;
+ALTER TABLE review_checks ADD COLUMN IF NOT EXISTS attempts integer NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS ticket_schedules (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  project_id uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  router_id uuid NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  title text NOT NULL,
+  scope text NOT NULL,
+  hours integer NOT NULL CHECK (hours BETWEEN 1 AND 720),
+  question integer CHECK (question IN (3,4)),
+  enabled boolean NOT NULL DEFAULT true,
+  next_at timestamptz NOT NULL DEFAULT now(),
+  last_at timestamptz,
+  last_note text,
+  ticket_id text REFERENCES tickets(id) ON DELETE SET NULL,
+  request_key text NOT NULL,
+  UNIQUE(project_id,request_key)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS scheduled_question ON ticket_schedules(project_id,question) WHERE enabled AND question IS NOT NULL;
+CREATE INDEX IF NOT EXISTS schedules_due ON ticket_schedules(next_at) WHERE enabled;
+
+-- Notification subscriptions are deliberately separate from the binding delivery gate.
+CREATE TABLE IF NOT EXISTS review_watchers (
+ project_id uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+ agent_id uuid NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+ revision text NOT NULL CHECK (revision ~ '^[a-f0-9]{40}$'),
+ ticket_id text REFERENCES tickets(id) ON DELETE SET NULL,
+ PRIMARY KEY(project_id,agent_id,revision)
+);
+CREATE INDEX IF NOT EXISTS review_watchers_commit ON review_watchers(project_id,revision);
+CREATE INDEX IF NOT EXISTS review_notifications ON agent_messages(project_id,(payload->>'runId')) WHERE kind='notice';
