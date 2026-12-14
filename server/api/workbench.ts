@@ -25,16 +25,35 @@ async function sessionToken(ctx: Ctx): Promise<string | null> {
   return c != null && c.startsWith('web_') ? c : null
 }
 
-async function resolveProject(db: Db, ctx: Ctx): Promise<{ projectId: string; userId: string; name: string; owner:boolean; version:number } | null> {
+async function resolveProject(db: Db, ctx: Ctx, sync = false) {
   const token = await sessionToken(ctx)
   if (token == null) return null
   const pid=ctx.req.headers['x-project-id']
   if(pid!=null&&(typeof pid!=='string'||!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(pid)))return null
-  const [r]=await db.query(`SELECT u.id,u.name,p.id AS pid,p.version,p.owner_id=u.id AS owner FROM login_sessions s
+  // One authenticated, user-scoped read for the sidebar and the selected
+  // conversation's stamp. Don't copy 100 message bodies across the DB link
+  // on every poll. Read receipts update the row's xmin, as do edits.
+  const extra = sync ? `,
+    (SELECT jsonb_agg(x) FROM (
+      SELECT sender.display_name AS name, count(*)::int AS n
+      FROM conversations c JOIN members sender ON sender.id=c.sender
+      WHERE c.project_id=p.id AND c.recipient=m.id AND c.read_at IS NULL
+      GROUP BY sender.display_name
+    ) x) AS unread,
+    CASE WHEN $3::text IS NOT NULL OR $4::text IS NOT NULL THEN (
+      SELECT md5(coalesce(string_agg(x.rev,',' ORDER BY x.id),'')) FROM (
+        SELECT c.id, c.id::text || '/' || c.xmin::text AS rev FROM conversations c
+        WHERE c.project_id=p.id AND (c.ticket_id=$3 OR ($3 IS NULL AND c.ticket_id IS NULL
+          AND EXISTS (SELECT 1 FROM members peer WHERE peer.project_id=p.id AND peer.display_name=$4
+            AND ((c.sender=m.id AND c.recipient=peer.id) OR (c.recipient=m.id AND c.sender=peer.id)))))
+        ORDER BY c.id DESC LIMIT 100
+      ) x
+    ) END AS stamp` : ''
+  const [r]=await db.query(`SELECT u.id,u.name,p.id AS pid,p.version,p.owner_id=u.id AS owner ${extra} FROM login_sessions s
     JOIN users u ON u.id=s.user_id JOIN projects p ON p.id=COALESCE($2::uuid,s.active_project)
     JOIN members m ON m.user_id=s.user_id AND m.project_id=p.id AND NOT m.suspended
-    WHERE s.id=$1 AND s.expires_at>now()`,[token,pid??null])
-  return r?{projectId:String(r.pid),userId:String(r.id),name:String(r.name),owner:r.owner===true,version:Number(r.version)}:null
+    WHERE s.id=$1 AND s.expires_at>now()`,[token,pid??null,...(sync ? [ctx.query.get('ticket') || null, ctx.query.get('peer') || null] : [])])
+  return r?{projectId:String(r.pid),userId:String(r.id),name:String(r.name),owner:r.owner===true,version:Number(r.version),unread:r.unread??[],stamp:r.stamp}:null
 }
 
 function unauthorized(ctx: Ctx): void {
@@ -54,9 +73,10 @@ export function registerWorkbenchRoutes(app: App, deps: WorkbenchDeps): void {
     return inm == null ? null : String(inm)
   }
 
-  const withEtag = async (ctx: Ctx, projectId: string, version:number, build: () => Promise<unknown>): Promise<void> => {
+  const versionTag = (projectId: string, version: number, overview: boolean) => `"${projectId}:${version}${overview ? ':overview' : ''}"`
+  const withEtag = async (ctx: Ctx, projectId: string, version:number, build: () => Promise<unknown>, overview = false): Promise<void> => {
     // Tag the version *before* reading, so a concurrent write is never hidden behind a 304.
-    const etag = `"${projectId}:${version}"`
+    const etag = versionTag(projectId, version, overview)
     ctx.header('ETag', etag)
     if (etagFor(ctx) === etag) {
       ctx.res.writeHead(304, { 'Cache-Control': 'no-store' })
@@ -66,6 +86,13 @@ export function registerWorkbenchRoutes(app: App, deps: WorkbenchDeps): void {
     const body = await build()
     ctx.json(body)
   }
+
+  app.get('/__dsh_a2a/sync', async ctx => {
+    const p = await resolveProject(db, ctx, true)
+    if (!p) return unauthorized(ctx)
+    ctx.json({ok:true, userId:p.userId, tag:versionTag(p.projectId,p.version,ctx.query.get('view')==='overview'),
+      unread:p.unread, stamp:p.stamp})
+  })
 
   // Generate on demand. Never add a copy of every prompt to polling responses.
   app.get('/__dsh_a2a/instructions', async ctx => {
@@ -145,14 +172,19 @@ export function registerWorkbenchRoutes(app: App, deps: WorkbenchDeps): void {
   app.get('/__dsh_a2a/superagent', async ctx => {
     const p = await resolveProject(db, ctx)
     if (p == null) return unauthorized(ctx)
+    const overview = ctx.query.get('view') === 'overview'
+    const key = p.projectId + (overview ? ':overview' : '')
     await withEtag(ctx, p.projectId,p.version, async () => {
-      const cached=shared.get(p.projectId)
+      const cached=shared.get(key)
       if(cached?.version===p.version && cached.expires>Date.now())return cached.value
       if(shared.size>=32)shared.delete(shared.keys().next().value!)
-      const value=stateView.saState(p.projectId)
-      shared.set(p.projectId,{version:p.version,expires:Date.now()+15_000,value})
-      try{return await value} catch(err){shared.delete(p.projectId);throw err}
-    })
+      const value=stateView.saState(p.projectId,overview)
+      shared.set(key,{version:p.version,expires:Date.now()+60_000,value})
+      try{return await value} catch(err){
+        if (shared.get(key)?.value === value) shared.delete(key)
+        throw err
+      }
+    },overview)
   })
 
   /** 工作台写动作（SaPane 的 act()）。 */

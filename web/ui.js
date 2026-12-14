@@ -54,19 +54,23 @@ export function localPath(path, fallback = '/home') {
 export const login = () =>
   location.replace('/login?next=' + encodeURIComponent(location.pathname + location.search + location.hash))
 export async function api(path, body, options = {}) {
+  // Never replay writes. Bound read latency, including the response body.
+  const timeout = body === undefined ? AbortSignal.timeout(15000) : undefined
   const response = await fetch(path, {
     method: body === undefined ? 'GET' : 'POST',
     body: JSON.stringify(body),
     headers: { 'Content-Type': 'application/json', ...options.headers },
     keepalive: options.keepalive,
+    signal: timeout,
   }).catch(() => {
-    throw new Error('网络连接中断，请检查网络后重试')
+    throw Object.assign(new Error(timeout?.aborted ? '读取超时，请重试' : '网络连接中断，请检查网络后重试'), { transient: true })
   })
   if (response.status === 401 && !options.public) login()
   if (response.status === 304) return null
   const data = await response.json().catch(() => null)
   if (!response.ok || !data || data.ok === false)
-    throw new Error(response.status >= 500 ? '服务暂时不可用，请稍后重试' : data?.error || '请求失败，请重试')
+    throw Object.assign(new Error(response.status >= 500 ? '服务暂时不可用，请稍后重试' : data?.error || '请求失败，请重试'),
+      { transient: response.status >= 500 || (response.ok && !data) })
   options.onTag?.(response.headers.get('etag'))
   return data
 }

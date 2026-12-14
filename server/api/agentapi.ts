@@ -26,7 +26,7 @@ export interface AgentApiDeps {
   effects: Effects
 }
 
-interface AgentCtx { projectId: string; agentId: string; name: string; role: string }
+interface AgentCtx { projectId: string; agentId: string; name: string; role: string; hasMail?: boolean }
 
 async function authenticate(db: Db, ctx: Ctx): Promise<AgentCtx | null> {
   const header = ctx.req.headers.authorization
@@ -46,6 +46,9 @@ async function authenticate(db: Db, ctx: Ctx): Promise<AgentCtx | null> {
       ? { projectId: String(a.project_id), agentId: String(a.id), name: String(a.name), role: String(a.role) }
       : null
   }
+  const mail = ctx.path === '/api/v1/agent/inbox'
+    ? ', EXISTS (SELECT 1 FROM agent_messages WHERE agent_id=identity.id AND read_at IS NULL) AS mail'
+    : ''
   const [row] = await db.query(`WITH identity AS (
      SELECT a.id,a.project_id,a.name,a.role FROM agents a JOIN members m ON m.id=a.member_id
      WHERE a.status='active' AND NOT m.suspended AND a.token_hash=$1
@@ -54,8 +57,8 @@ async function authenticate(db: Db, ctx: Ctx): Promise<AgentCtx | null> {
        AND (last_seen_at IS NULL OR last_seen_at<now()-interval '90 seconds') RETURNING project_id
    ), changed AS (
      UPDATE projects SET version=version+1 WHERE id IN (SELECT project_id FROM seen)
-   ) SELECT * FROM identity`,[digest])
-  return row ? { projectId: String(row.project_id), agentId: String(row.id), name: String(row.name), role: String(row.role) } : null
+   ) SELECT identity.*${mail} FROM identity`,[digest])
+  return row ? { projectId: String(row.project_id), agentId: String(row.id), name: String(row.name), role: String(row.role), hasMail: row.mail === true } : null
 }
 
 export function registerAgentApi(app: App, deps: AgentApiDeps): void {
@@ -285,10 +288,27 @@ export function registerAgentApi(app: App, deps: AgentApiDeps): void {
 
   /** 收件箱（邮箱）：assignment / input / candidate / relay / notice。 */
   app.get('/api/v1/agent/inbox', async ctx => {
-    const a = await guard(ctx)
+    const wait = Math.min(16_000, Math.max(0, Number(ctx.query.get('waitMs')) || 0))
+    const revision = db.changes.mail.revision
+    await effects.settled()
+    let a = await guard(ctx)
     if (a == null) return
-    await effects.flushInbox()
-    const rows = await db.query(
+    if (wait > 0 && !a.hasMail && !ctx.res.destroyed) {
+      // No pool checkout while waiting. Track commits before the first read
+      // so an insert between the read and registering a listener isn't lost.
+      const abort = new AbortController()
+      const close = () => abort.abort()
+      ctx.res.once('close', close)
+      try {
+        await db.changes.mail.wait(revision, wait, abort.signal)
+      } finally {
+        ctx.res.off('close', close)
+      }
+      if (ctx.res.destroyed) return
+      a = await guard(ctx) // membership, role and token may have changed
+      if (!a) return
+    }
+    const rows = !a.hasMail ? [] : await db.query(
       `SELECT id, kind, payload, created_at FROM agent_messages WHERE agent_id = $1 AND read_at IS NULL
         ORDER BY CASE WHEN payload->>'kind'='requirements' THEN -1 WHEN kind IN ('candidate','assignment','dm','input','comment') THEN 0
           WHEN kind='notice' AND (payload ? 'runId' OR payload ? 'cycle') THEN 1 ELSE 2 END,
@@ -297,7 +317,7 @@ export function registerAgentApi(app: App, deps: AgentApiDeps): void {
     const messages = (rows as Array<Record<string, unknown>>).map(m => ({
       id: Number(m.id), kind: String(m.kind), payload: m.payload, createdAt: isoOf(m.created_at),
     }))
-    ctx.json({ ok: true, count: messages.length, messages, ...(a.role === 'router' ? { patrolSeconds: 60 } : {}) })
+    ctx.json({ ok: true, count: messages.length, messages, ...(wait ? { waited: true } : {}), ...(a.role === 'router' ? { patrolSeconds: 60 } : {}) })
   })
 
   /** 标记收件箱消息已读。 */

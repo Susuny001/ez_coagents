@@ -48,7 +48,7 @@ import {
   readdirSync,
 } from 'node:fs'
 import { randomBytes } from 'node:crypto'
-const VERSION = '4.4.0'
+const VERSION = '4.4.1'
 
 function env(name, fallback) {
   const v = process.env[name]
@@ -548,7 +548,9 @@ async function main() {
       while (true) {
         let inbox
         try {
-          inbox = (await api('/agent/inbox')).json
+          // Leave headroom under both 25s transport timeouts for a cold DB.
+          const waitMs = Math.max(0, Math.min(16000, deadline - Date.now()))
+          inbox = (await api('/agent/inbox' + (waitMs ? '?waitMs=' + waitMs : ''))).json
           failures = 0
         } catch (err) {
           if (cmd !== 'listen' || !/(?:网络连接失败|无法连接|HTTP (?:429|5\d\d))/.test(err.message)) throw err
@@ -585,7 +587,7 @@ async function main() {
           out(inbox)
           break
         }
-        await delay(Math.min(6000, deadline - Date.now()))
+        if (!inbox.waited) await delay(Math.min(6000, deadline - Date.now()))
       }
       break
     }

@@ -14,6 +14,7 @@ import { createDb } from './db.js'
 import { Engine } from './engine/engine.js'
 import { Effects } from './engine/effects.js'
 import { Watchdog } from './engine/watchdog.js'
+import { PassClock } from './engine/wake.js'
 import { StateView } from './engine/state.js'
 import { App } from './api/http.js'
 import { registerAuthRoutes } from './api/auth.js'
@@ -77,7 +78,8 @@ export async function main(): Promise<void> {
     serveFile(ctx, webRoot, 'agent.html', 'text/html; charset=utf-8')
   })
   app.get('/app/:projectId', async ctx => {
-    // 工作台仅注入项目 ID。会话保留在 HttpOnly Cookie。
+    // Only the current user's display name and this project's UI metadata
+    // enter the shell. Never expose a session token or list other projects.
     if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(ctx.params.projectId)) {
       return ctx.json({ error: '无效的项目地址' }, 404)
     }
@@ -89,12 +91,14 @@ export async function main(): Promise<void> {
       return
     }
     const [valid]=await db.query(`WITH access AS (
-      SELECT s.id,EXISTS(SELECT 1 FROM members m WHERE m.project_id=$1 AND m.user_id=s.user_id AND NOT m.suspended) AS allowed
-      FROM login_sessions s WHERE s.id=$2 AND s.expires_at>now()
+      SELECT s.id,s.user_id,u.name,p.name AS project,p.owner_id=s.user_id AS owner,
+        EXISTS(SELECT 1 FROM members m WHERE m.project_id=$1 AND m.user_id=s.user_id AND NOT m.suspended) AS allowed
+      FROM login_sessions s JOIN users u ON u.id=s.user_id LEFT JOIN projects p ON p.id=$1
+      WHERE s.id=$2 AND s.expires_at>now()
     ), switch AS (
       UPDATE login_sessions SET active_project=$1 WHERE id IN(SELECT id FROM access WHERE allowed)
         AND active_project IS DISTINCT FROM $1
-    ) SELECT allowed FROM access`,[ctx.params.projectId,token])
+    ) SELECT allowed,user_id,name,project,owner FROM access`,[ctx.params.projectId,token])
     if (!valid?.allowed) {
       ctx.res.writeHead(302, { Location: valid?'/home?missing=1':login })
       ctx.res.end()
@@ -102,9 +106,12 @@ export async function main(): Promise<void> {
     }
     // 关键修复：vite base:'./' 产出相对资源路径，在 /app/<uuid> 路径下会解析成
     // /app/assets/…（404）导致整页空白 —— 注入前改写为根绝对路径。
+    const bootstrap = JSON.stringify({
+      user: { id: valid.user_id, name: valid.name }, projects: [{ id: ctx.params.projectId, name: valid.project, owner: valid.owner }],
+    }).replace(/</g, '\\u003c')
     const shell = readFileSync(join(nexusRoot, 'index.html'), 'utf8')
       .replace(/(src|href)="\.\//g, '$1="/')
-      .replace('<head>', `<head><script>window.__ST_PROJECT__=${JSON.stringify(ctx.params.projectId)};</script>`)
+      .replace('<head>', () => `<head><script>window.__ST_PROJECT__=${JSON.stringify(ctx.params.projectId)};window.__ST_ACCOUNT__=${bootstrap};</script>`)
     ctx.res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' })
     ctx.res.end(shell)
   })
@@ -143,12 +150,14 @@ export async function main(): Promise<void> {
     const recovered = await engine.recovery(pid)
     if (recovered > 0) console.log(`[recovery] 项目 ${pid} 恢复了 ${recovered} 个中断派工`)
   }
+  const passClock = new PassClock(db, cfg.launchTimeoutMs)
   let passRunning = false
   const runPass = async (): Promise<void> => {
-    if (passRunning) return
+    if (passRunning || (process.env.MULTI_INSTANCE !== '1' && !passClock.due())) return
     passRunning = true
     try {
-      await runSchedules(db,engine).catch(err=>console.error('[schedules]',err.message))
+      let failed = false
+      await runSchedules(db,engine).catch(err=>{ failed = true; console.error('[schedules]',err.message) })
       const all = await db.query(`SELECT id FROM projects`)
       for (const p of all as Array<Record<string, unknown>>) {
         const pid = String(p.id)
@@ -156,10 +165,12 @@ export async function main(): Promise<void> {
           await watchdog.pass(pid)
           await engine.evaluateDue(pid)
         } catch (err) {
+          failed = true
           console.error(`[pass] 项目 ${pid} 巡检失败：${(err as Error).message}`)
         }
       }
       await effects.processDue(80)
+      if (!failed) await passClock.arm()
     } finally {
       passRunning = false
     }

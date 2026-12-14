@@ -38,6 +38,9 @@ export function registerJudge(app: App, db: Db, resolve: Resolve, base: string) 
    FROM review_profiles JOIN projects p ON p.id=project_id WHERE project_id=$1`,
       [a.projectId],
     )
+    const seen = db.changes.hostedProbe.lastSeen(a.projectId)
+    if (config?.github_runner && seen > (config.github_seen ? new Date(String(config.github_seen)).getTime() : 0))
+      config.github_seen = new Date(seen)
     const runs = await db.query<{ checks: Parameters<typeof digest>[0][] }>(
       `SELECT r.*, ($3::text IS NULL OR ${approvedGoal}) AS "goalApproved",
     (SELECT jsonb_agg(jsonb_build_object('id',c.id,'title',c.title,'question',c.question,
@@ -212,6 +215,9 @@ export function registerJudge(app: App, db: Db, resolve: Resolve, base: string) 
   app.post('/api/v1/judge/:op', async (ctx) => {
     const token = String(ctx.req.headers.authorization || '').replace(/^Bearer /, '')
     const hosted = await verifiedJudge(token)
+    const probe = hosted && ctx.params.op === 'probe' && process.env.MULTI_INSTANCE !== '1'
+    const revision = db.changes.reviews.revision
+    if (probe && db.changes.hostedProbe.skip(revision)) return ctx.json({ ok: true, pending: false })
     const [p] = hosted
       ? await db.query(
           "UPDATE review_profiles SET github_seen=now() WHERE mode='flatbread' AND github_runner RETURNING project_id,generation,seeds",
@@ -220,7 +226,10 @@ export function registerJudge(app: App, db: Db, resolve: Resolve, base: string) 
           "UPDATE review_profiles SET last_seen=now() WHERE mode='flatbread' AND token_hash=$1 RETURNING project_id,generation,seeds",
           [hashId(token)],
         )
-    if (!p && hosted && ctx.params.op === 'probe') return ctx.json({ ok: true, pending: false })
+    if (!p && hosted && ctx.params.op === 'probe') {
+      if (probe) db.changes.hostedProbe.remember(revision, '')
+      return ctx.json({ ok: true, pending: false })
+    }
     if (!p) return ctx.json({ error: '评测端凭证无效' }, 401)
     const pid = p.project_id
     const eligible = `y.project_id=$1 AND y.generation=$2 AND x.question IN (3,4) AND (x.status='queued'
@@ -228,10 +237,13 @@ export function registerJudge(app: App, db: Db, resolve: Resolve, base: string) 
        OR (x.status='error' AND x.attempts<2 AND x.finished_at<now()-interval '15 minutes'))`
     if (ctx.params.op === 'probe') {
       const [check] = await db.query(
-        `SELECT EXISTS(SELECT 1 FROM review_checks x JOIN review_runs y ON y.id=x.run_id
-        WHERE ${eligible}) AS pending`,
+        `SELECT coalesce(bool_or(${eligible}), false) AS pending,
+           coalesce(bool_or(x.status='running' OR (x.status='error' AND x.attempts<2)), false) AS retry
+         FROM review_checks x JOIN review_runs y ON y.id=x.run_id
+         WHERE y.project_id=$1 AND y.generation=$2 AND x.question IN (3,4)`,
         [pid, p.generation],
       )
+      if (probe && !check.pending && !check.retry) db.changes.hostedProbe.remember(revision, String(pid))
       return ctx.json({ ok: true, pending: check.pending })
     }
     if (ctx.params.op === 'claim') {

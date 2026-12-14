@@ -112,18 +112,23 @@ export class StateView {
   }
 
   /** GET /__dsh_a2a/superagent 响应体（SaState）。 */
-  async saState(projectId: string): Promise<Record<string, unknown>> {
+  async saState(projectId: string, overview = false): Promise<Record<string, unknown>> {
+    // The landing page displays pending requests only. In particular it
+    // never needs to fetch 60 historical discussions, reports or schedules.
+    const visible = `state->'evaluating'->>'id' IS NOT NULL OR state->'queued'->0 IS NOT NULL` +
+      (overview ? '' : ` OR key='web:general' OR key IN (
+        SELECT key FROM threads WHERE project_id=$1 ORDER BY last_at DESC NULLS LAST LIMIT 60)`)
     const [projRows, tickets, threads, decisions, triggers, members, agents, hooks, profile, schedules] = await Promise.all([
-      this.db.query(`SELECT settings FROM projects WHERE id = $1`, [projectId]),
+      this.db.query(`SELECT ${overview ? "settings - ARRAY['goal','routerPrompt','workerPrompt','observerPrompt','delivery']" : "settings"} AS settings
+        FROM projects WHERE id = $1`, [projectId]),
       this.engine.listTickets(projectId),
       this.db.query(
         `SELECT project_id, key, ref_source, ref_id, label, created_at, last_at, state,meta FROM threads WHERE project_id = $1 AND (
-        key='web:general' OR state->'evaluating'->>'id' IS NOT NULL OR jsonb_array_length(state->'queued')>0 OR
-        key IN (SELECT key FROM threads WHERE project_id=$1 ORDER BY last_at DESC NULLS LAST LIMIT 60)
+        ${visible}
       ) ORDER BY last_at DESC NULLS LAST`,
         [projectId],
       ),
-      this.db.query(
+      overview ? [] : this.db.query(
         `SELECT id, thread_key, kind, at, trigger_ids, ticket_id, reason, decided_by FROM decisions WHERE project_id = $1 ORDER BY at DESC LIMIT 60`,
         [projectId],
       ),
@@ -132,24 +137,23 @@ export class StateView {
         SELECT id, source, actor_id, person, at, thread_key, text FROM triggers
         WHERE project_id=h.project_id AND thread_key=h.key ORDER BY at DESC LIMIT CASE WHEN h.key='web:general' THEN 50 ELSE 12 END
       ) recent WHERE h.project_id=$1 AND (
-        h.key='web:general' OR h.state->'evaluating'->>'id' IS NOT NULL OR jsonb_array_length(h.state->'queued')>0 OR
-        h.key IN (SELECT key FROM threads WHERE project_id=$1 ORDER BY last_at DESC NULLS LAST LIMIT 60)
+        ${visible}
       ) ORDER BY recent.at DESC`,
         [projectId],
       ),
-      this.db.query(
+      overview ? [] : this.db.query(
         `SELECT id, kind, role, display_name FROM members WHERE project_id = $1 AND suspended = false`,
         [projectId],
       ),
       this.db.query(
-        `SELECT a.id, a.name, a.role,a.profile, a.status, a.last_seen_at, a.session_started_at,a.session_ended_at FROM agents a JOIN members m ON m.agent_id = a.id WHERE m.project_id = $1 AND NOT m.suspended ORDER BY a.created_at`,
+        `SELECT a.id, a.name, a.role,${overview ? "a.profile-'prompt'" : "a.profile"} AS profile, a.status, a.last_seen_at, a.session_started_at,a.session_ended_at FROM agents a JOIN members m ON m.agent_id = a.id WHERE m.project_id = $1 AND NOT m.suspended ORDER BY a.created_at`,
         [projectId],
       ),
       this.db.query('SELECT repo,events_received,last_event_at FROM github_hooks WHERE project_id=$1', [
         projectId,
       ]),
       this.db.query('SELECT mode FROM review_profiles WHERE project_id=$1', [projectId]),
-      this.db.query(scheduleList,[projectId]),
+      overview ? [] : this.db.query(scheduleList,[projectId]),
     ])
     const settings = ((projRows[0] as Record<string, unknown> | undefined)?.settings ?? {}) as Record<string, unknown>
     const memberRows = members as Array<Record<string, unknown>>
@@ -187,7 +191,7 @@ export class StateView {
         createdAt: isoOf(th.created_at),
         lastAt: th.last_at == null ? null : isoOf(th.last_at),
         evaluating: state.evaluating == null ? null : { id: state.evaluating.id, deadline: state.evaluating.deadline },
-        queued: state.queued ?? [],
+        queued: Array.isArray(state.queued) ? state.queued : [],
         triggers: thTriggers,
         decisions: thDecisions,
         replies: [],
@@ -217,17 +221,19 @@ export class StateView {
         mandate: {
           strength: t.mandate.strength,
           scope: t.mandate.scope,
-          basis: { via: t.mandate.basis.via },
+          // Historical imports can lack basis. Don't discard the entire project
+          // (or invent an origin) because one ticket has no provenance.
+          basis: { via: t.mandate.basis?.via },
           actor: t.mandate.actor,
         },
-        channels: t.channels,
-        latestReport: t.latest_report,
-        check,
+        channels: overview ? undefined : t.channels,
+        latestReport: overview && t.latest_report ? { state: t.latest_report.state, summary: t.latest_report.summary } : t.latest_report,
+        check: overview ? { state: check.state } : check,
         ended: t.ended ?? undefined,
         attention: !t.mandate.kind && last?.question != null ? { question: last.question } : undefined,
-        follows: t.follows.map((f) => ({ thread: f.thread, closed: f.closed })),
+        follows: overview ? undefined : t.follows.map((f) => ({ thread: f.thread, closed: f.closed })),
         delivery: t.delivery ?? undefined,
-        assignments: t.assignments.map((a) => ({
+        assignments: overview ? (last ? [{ member: last.member, interrupted: last.interrupted }] : []) : t.assignments.map((a) => ({
           id: a.id,
           startedAt: a.startedAt,
           endedAt: a.endedAt,
@@ -237,7 +243,7 @@ export class StateView {
           report:
             a.report == null ? undefined : { state: a.report.state, summary: a.report.summary, at: a.report.at },
         })),
-        inputs: t.inputs.map((i) => ({ id: i.id, text: i.text, person: i.person, read: i.readAt != null })),
+        inputs: overview ? [] : t.inputs.map((i) => ({ id: i.id, text: i.text, person: i.person, read: i.readAt != null })),
         stage,
       }
     })
@@ -246,7 +252,8 @@ export class StateView {
       github: hooks[0] ?? null,
       schedules,
       reviewMode: profile[0]?.mode,
-      requirements: rules,
+      overview,
+      requirements: overview ? undefined : rules,
       people: memberRows.filter((m) => m.kind === 'human').map((m) => String(m.display_name)),
       agents: agentRows.map((a) => ({
         id: a.id,

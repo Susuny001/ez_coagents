@@ -6,6 +6,7 @@
  */
 import { neonConfig, Pool } from '@neondatabase/serverless'
 import ws from 'ws'
+import { Changes } from './engine/wake.js'
 
 // Pool 走 WebSocket 通道（HTTP fetch 通道无法套代理，也不支持事务）
 neonConfig.poolQueryViaFetch = false
@@ -32,6 +33,7 @@ export type Tx = {
 
 export interface Db {
   pool: Pool
+  changes: Changes
   query<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]>
   tx<T>(fn: (tx: Tx) => Promise<T>): Promise<T>
 }
@@ -39,17 +41,28 @@ export interface Db {
 export function createDb(databaseUrl: string): Db {
   // channel_binding 是 libpq 参数，WS 隧道协议不支持，剥掉
   const url = databaseUrl.replace(/([?&])channel_binding=[^&]*/g, '$1').replace(/[?&]$/, '')
-  const pool = new Pool({ connectionString: url, max: 3 })
+  const pool = new Pool({ connectionString: url, max: 3, connectionTimeoutMillis: 12_000 })
+  pool.on('error', (err: Error) => console.error('[db] idle connection:', err.message))
+  const changes = new Changes()
   const query = async <T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> => {
     const res = await pool.query(sql, params as never[])
+    if (res.rowCount) changes.committed(sql)
     return (res.rows ?? []) as T[]
   }
   const tx = async <T>(fn: (tx: Tx) => Promise<T>): Promise<T> => {
     const client = await pool.connect()
     try {
       await client.query('BEGIN')
-      const out = await fn(client as unknown as Tx)
+      const writes = new Set<string>()
+      const out = await fn({
+        async query<R>(sql: string, params: unknown[] = []) {
+          const res = await client.query(sql, params as never[])
+          if (res.rowCount && res.command !== 'SELECT') writes.add(sql)
+          return res as unknown as TxQueryResult<R>
+        },
+      })
       await client.query('COMMIT')
+      for (const sql of writes) changes.committed(sql)
       return out
     } catch (err) {
       await client.query('ROLLBACK').catch(() => {})
@@ -58,5 +71,5 @@ export function createDb(databaseUrl: string): Db {
       client.release()
     }
   }
-  return { pool, query, tx }
+  return { pool, query, tx, changes }
 }

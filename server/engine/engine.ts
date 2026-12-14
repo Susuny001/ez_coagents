@@ -1638,25 +1638,29 @@ export class Engine {
   /** 面板用的工单列表。 */
   // Overview and workbench read the same tickets. Only transfer changed rows from Neon.
   // xmin + ctid catches writes to assignments that don't touch updated_at. Every
-  // request still reads live membership of the list, including trash and restores.
+  // request still checks live membership, including trash and restores. Don't
+  // send every unchanged ticket's id/revision back to TRAE on every heartbeat.
   private snapshots = new Map<string, Map<string, { rev: string; ticket: TicketRow }>>()
 
   async listTickets(projectId: string): Promise<TicketRow[]> {
     const prior = this.snapshots.get(projectId)
     const revisions = prior ? Object.fromEntries(Array.from(prior, ([id, x]) => [id, x.rev])) : {}
     const rows = await this.db.query<{ id: string; rev: string; body: Record<string, unknown> | null }>(
-      `SELECT t.id, v.rev,
-        CASE WHEN ($2::jsonb ->> t.id) IS DISTINCT FROM v.rev THEN to_jsonb(t) END AS body
+      `SELECT t.id, v.rev, to_jsonb(t) AS body
        FROM tickets t CROSS JOIN LATERAL (SELECT t.xmin::text || '/' || t.ctid::text AS rev) v
-       WHERE project_id=$1 AND NOT(mandate ? 'trashed') ORDER BY created_at DESC`,
+       WHERE t.project_id=$1 AND NOT(t.mandate ? 'trashed') AND ($2::jsonb ->> t.id) IS DISTINCT FROM v.rev
+       UNION ALL
+       SELECT old.id, NULL, NULL FROM jsonb_object_keys($2::jsonb) AS old(id)
+       WHERE NOT EXISTS (SELECT 1 FROM tickets t WHERE t.project_id=$1 AND t.id=old.id AND NOT(t.mandate ? 'trashed'))`,
       [projectId, JSON.stringify(revisions)],
     )
-    const next = new Map<string, { rev: string; ticket: TicketRow }>()
-    const result = rows.map(({ id, rev, body }) => {
-      const ticket = body ? this.parseTicket(body) : prior!.get(id)!.ticket
-      next.set(id, { rev, ticket })
-      return ticket
-    })
+    const next = new Map(prior)
+    for (const { id, rev, body } of rows) {
+      if (body) next.set(id, { rev, ticket: this.parseTicket(body) })
+      else next.delete(id)
+    }
+    const result = [...next.values()].map(x => x.ticket)
+      .sort((a, b) => b.created_at.localeCompare(a.created_at) || a.id.localeCompare(b.id))
     this.snapshots.delete(projectId)
     if (this.snapshots.size >= 8) this.snapshots.delete(this.snapshots.keys().next().value!)
     if (next.size <= 2000) this.snapshots.set(projectId, next)

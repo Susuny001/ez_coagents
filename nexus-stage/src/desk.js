@@ -25,6 +25,7 @@ const id = window.__ST_PROJECT__
 const root = '/app/' + id
 const projectApi = '/api/projects/' + id
 const endpoint = '/__dsh_a2a/superagent'
+const stateUrl = () => endpoint + (tab === 'overview' ? '?view=overview' : '')
 let params = new URLSearchParams(location.search)
 const pages = {
   overview: ['grid', '项目总览'],
@@ -722,7 +723,7 @@ async function refreshMail(poll = false) {
   const pending = readMail()
   mailRequest = pending
   try {
-    await pending
+    return await pending
   } finally {
     if (mailRequest === pending) mailRequest = null
   }
@@ -732,15 +733,14 @@ async function readMail() {
   const v = ++messageRun
   const ticketId = tab === 'tickets' ? params.get('ticket') : null
   const box = $('history')
-  const [alerts, feed] = await Promise.all([
-    call('unread'),
-    box
-      ? call(
-          'messages?' +
-            (ticketId ? 'ticket=' + encodeURIComponent(ticketId) : 'peer=' + encodeURIComponent(activePeer)),
-        )
-      : null,
-  ])
+  const target = box ? (ticketId ? 'ticket=' + encodeURIComponent(ticketId) : 'peer=' + encodeURIComponent(activePeer)) : ''
+  const alerts = await call('sync?view=' + tab + '&' + target)
+  if (v !== messageRun) return
+  if (me.user.id && alerts.userId !== me.user.id) {
+    location.reload()
+    return
+  }
+  const feed = box && (!alerts.stamp || box.dataset.stamp !== alerts.stamp) ? await call('messages?' + target) : null
   if (v !== messageRun) return
   unread = alerts.unread
   if (feed && box === $('history')) {
@@ -773,6 +773,7 @@ async function readMail() {
       unread = unread.filter((u) => u.name !== activePeer)
       await call('seen', { ids })
     }
+    if (alerts.stamp && v === messageRun) box.dataset.stamp = alerts.stamp
   }
   if (v !== messageRun) return
   const count = unread.reduce((a, b) => a + b.n, 0)
@@ -781,6 +782,7 @@ async function readMail() {
   document.title = (count ? '(' + count + ') ' : '') + pages[tab][1] + ' · ' + project.name
   for (const el of document.querySelectorAll('[data-contact]'))
     el.textContent = unread.find((u) => u.name === el.dataset.contact)?.n || ''
+  return alerts
 }
 function organisation() {
   const roster = active()
@@ -1120,7 +1122,7 @@ async function refresh(force = false) {
   try {
     let nextTag
     if (tab === 'activity') monitor = await api('/__dsh_a2a/monitor', undefined, { headers: scope })
-    const next = await api(endpoint, undefined, {
+    const next = await api(stateUrl(), undefined, {
       headers: { ...scope, ...(!force && tag ? { 'If-None-Match': tag } : {}) },
       onTag: (value) => {
         nextTag = value
@@ -1220,6 +1222,15 @@ function navigate(url, push) {
   messageRun++
   frame()
   $('sync').textContent = '同步中'
+  if (data.overview && tab !== 'overview') {
+    // Never render a detail page (especially an edit form) from summary data.
+    refresh(true).catch((err) => {
+      $('sync').textContent = '未同步'
+      message(err.message)
+      $('content').innerHTML = '<p class="sub">未能载入完整项目。请点右上角刷新重试。</p>'
+    })
+    return
+  }
   draw().catch((err) => message(err.message))
   for (const [field, val] of drafts.get(current) || []) if ($(field)) $(field).value = val
   if (location.hash !== '#roles') window.scrollTo(0, history.state?.scroll || 0)
@@ -1228,26 +1239,31 @@ function navigate(url, push) {
   else $('sync').textContent = '已载入'
   if (!$('history')) refreshMail().catch(() => {})
 }
+async function initialState() {
+  // Retry only the initial idempotent read. During a slow retry the existing
+  // read-only preview remains usable; a user browsing it keeps control.
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await api(stateUrl(), undefined, { headers: scope, onTag: value => { tag = value } })
+    } catch (error) {
+      if (!error.transient || attempt >= 2) return null
+      await new Promise(done => setTimeout(done, 1000 * (attempt + 1)))
+    }
+  }
+}
 async function start() {
-  const account = api('/api/me')
-  const initial = api(endpoint, undefined, {
-    headers: scope,
-    onTag: (v) => {
-      tag = v
-    },
-  }).catch(() => null)
-  me = await account
+  me = window.__ST_ACCOUNT__ || (await api('/api/me'))
   project = me.projects.find((p) => p.id === id)
   if (!project) return location.replace('/home')
-  data = await firstSnapshot(initial, {
+  data = await firstSnapshot(initialState(), {
     app: $('app'),
     name: project.name,
     ticket: tab === 'tickets' ? params.get('ticket') : null,
     read: (query) => api('/__dsh_a2a/ticket-preview?' + query, undefined, { headers: scope }),
   })
   if (!data) return // Read-only mode has no background pollers or write handlers.
-  if (tab === 'activity') monitor = await call('monitor')
   frame()
+  if (tab === 'activity') monitor = await call('monitor')
   $('sync').textContent = '已同步'
   await draw()
   // Keep authenticated project data in this tab only. History changes never require a shell round trip.
@@ -1281,39 +1297,43 @@ async function start() {
     history.replaceState({ ...history.state, from }, '', location.href)
   })
   window.addEventListener('popstate', () => navigate(location.href, false))
-  const poll = () => {
+  let judgeRevision, judgeChecked = 0
+  const poll = async () => {
     if (document.hidden) return
+    const sync = await refreshMail(true)
+    if (!sync || document.hidden) return
     if (tab === 'judge' && $('judgeKey') && !$('judgeKey').hidden) return
-    if (tab === 'judge')
-      return loadJudge(true).catch(() => {
-        $('sync').textContent = '审查同步重试中'
-      })
-    if (!['help', 'github', 'canvas', 'activity'].includes(tab))
-      refresh().catch(() => {
-        $('sync').textContent = '同步失败，正在重试'
-      })
-  }
-  const mailPoll = () =>
-    refreshMail(true).catch(() => {
-      $('sync').textContent = '消息同步重试中'
-    })
-  if (!$('history')) mailPoll()
-  setInterval(poll, 8000)
-  setInterval(mailPoll, 5000)
-  document.addEventListener('visibilitychange', () => {
-    poll()
-    mailPoll()
-  })
-  window.addEventListener('pageshow', (ev) => {
-    if (ev.persisted) {
-      poll()
-      mailPoll()
+    if (tab === 'judge') {
+      if (judgeRevision === sync.tag && Date.now() - judgeChecked < 60000) return
+      await loadJudge(true)
+      judgeRevision = sync.tag
+      judgeChecked = Date.now()
+      return
     }
+    if (['help', 'github', 'canvas', 'activity'].includes(tab)) return
+    if (sync.tag !== tag) return refresh()
+    nextPresence()
+    if (tab === 'timeline') $('timeline')?.controller.tick()
+    if (!reading) $('sync').textContent = '已同步'
+  }
+  const tick = () => poll().catch(() => {
+    $('sync').textContent = '同步失败，正在重试'
+  })
+  if (!$('history')) void tick()
+  setInterval(tick, 6000)
+  document.addEventListener('visibilitychange', tick)
+  window.addEventListener('pageshow', (ev) => {
+    if (ev.persisted) void tick()
   })
 }
 start().catch((err) => {
-  if ($('msg')) message(err.message)
-  else
+  if ($('msg')) {
+    $('sync').textContent = '未同步'
+    message(err.message)
+    $('content').innerHTML = '<button id="retry" class="primary">重新加载工单</button>'
+    $('retry').onclick = $('refresh').onclick = () => location.reload()
+    $('refresh').disabled = false
+  } else
     $('app').innerHTML =
-      `<div class="wrap">${btn('/home', 'back', '返回项目列表')}<p class="msg err">${e(err.message)}</p></div>`
+      `<div class="wrap">${btn('/home', 'back', '返回项目列表')} ${btn(current, 'refresh', '重新加载')}<p class="msg err">${e(err.message)}</p></div>`
 })
