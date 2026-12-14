@@ -48,7 +48,7 @@ import {
   readdirSync,
 } from 'node:fs'
 import { randomBytes } from 'node:crypto'
-const VERSION = '4.3.0'
+const VERSION = '4.4.0'
 
 function env(name, fallback) {
   const v = process.env[name]
@@ -63,7 +63,7 @@ let token = env('SUPERNET_TOKEN', env('SUPERNET_KEY', ''))
 // Feed the bearer header on stdin, never via a subprocess argument or a log.
 function proxied(url, payload) {
   return new Promise((resolve, reject) => {
-    const args = ['-q', '-sS', '--max-time', '25', '--header', '@-', '-w', '\n%{http_code}', url]
+    const args = ['-q', '-sS', '--compressed', '--max-time', '25', '--header', '@-', '-w', '\n%{http_code}', url]
     if (payload) args.push('-H', 'Content-Type: application/json', '--data-raw', payload)
     const child = spawn('curl', args)
     child.stdout.setEncoding('utf8')
@@ -361,6 +361,7 @@ async function main() {
 汇总   goal-report 目标ID [--submit] --method 做法 --test 测试及结论 --evidence 路径 --next 下一步 [--run 审查ID] -- 摘要
 审批   approve 执行单ID --at 报告时间 -- 依据 | return 执行单ID --at 报告时间 -- 修改要求
 管理   edit 工单ID --title 标题 --scope 范围 | move 工单ID... --parent 新上级ID
+分工   dispatch [上级ID] 仅总工。看可派成员、跨总工负载、本人任务或该上级和直接子单。status 超时先查这里。
 值守   watch --wait 60 或 listen [--wait 秒]。消息到达或超时后重查 status。总工 listen 最长等 60 秒，查 handoff.reviewQueue、needsHelp、patrol 循环工单与审查积压，再查 workers 补位。获准交班才 exit --confirm-exit -- 交接摘要
 派新单 ticket-create --member 执行者 --title 标题 --scope 范围 --request-id 唯一键 [--parent 工单ID] [--judge]
 接需求 decide 触发ID --kind accept --member 执行者 --title 标题 --scope 范围 [--judge]
@@ -405,6 +406,9 @@ async function main() {
           })
         ).json,
       )
+      break
+    case 'dispatch':
+      out((await api('/agent/dispatch' + (positional[0] ? '?parent=' + encodeURIComponent(positional[0]) : ''))).json)
       break
     case 'requirements':
       out((await api('/agent/requirements')).json)
@@ -581,7 +585,7 @@ async function main() {
           out(inbox)
           break
         }
-        await delay(Math.min(3000, deadline - Date.now()))
+        await delay(Math.min(6000, deadline - Date.now()))
       }
       break
     }
@@ -718,7 +722,7 @@ async function main() {
     }
     default: {
       console.error(
-        `codex-agent CLI v${VERSION}\n用法见文件头注释。命令：help|connect|instructions|status|trace|ticket-create --member 名 --title 标题 --scope 范围 --request-id 键 [--parent 工单ID] [--judge]|recall|dm|reply|messages|discussion|comment|comments|review|deliver|judge|results|watch|inbox|inbox-read|ack|read|ticket|report|message|decide|handback|bind-thread|heartbeat|state|exit`,
+        `codex-agent CLI v${VERSION}\n用法见文件头注释。命令：help|connect|instructions|status|trace|dispatch|ticket-create --member 名 --title 标题 --scope 范围 --request-id 键 [--parent 工单ID] [--judge]|recall|dm|reply|messages|discussion|comment|comments|review|deliver|judge|results|watch|inbox|inbox-read|ack|read|ticket|report|message|decide|handback|bind-thread|heartbeat|state|exit`,
       )
       process.exit(64)
     }
@@ -727,5 +731,9 @@ async function main() {
 
 void main().catch((err) => {
   console.error('请求失败：', err.message)
+  if (['status','overview','connect','watch','listen'].includes(cmd))
+    console.error('总工可单独运行 dispatch [上级ID] 查人员负载与子单，ticket 工单ID 查范围。沿用原 --as 身份。')
+  if (cmd === 'ticket-create')
+    console.error('结果不明时先核实子单，重试必须保持同一 --request-id 和参数。')
   process.exit(1)
 })

@@ -1636,14 +1636,31 @@ export class Engine {
   }
 
   /** 面板用的工单列表。 */
+  // Overview and workbench read the same tickets. Only transfer changed rows from Neon.
+  // xmin + ctid catches writes to assignments that don't touch updated_at. Every
+  // request still reads live membership of the list, including trash and restores.
+  private snapshots = new Map<string, Map<string, { rev: string; ticket: TicketRow }>>()
+
   async listTickets(projectId: string): Promise<TicketRow[]> {
-    const rows = await this.db.query(
-      `SELECT id, project_id, title, created_at, updated_at, ended, mandate, channels, follows, inputs, assignments, delivery, latest_report
-       FROM tickets WHERE project_id = $1 AND NOT(mandate ? 'trashed')
-         ORDER BY created_at DESC`,
-      [projectId],
+    const prior = this.snapshots.get(projectId)
+    const revisions = prior ? Object.fromEntries(Array.from(prior, ([id, x]) => [id, x.rev])) : {}
+    const rows = await this.db.query<{ id: string; rev: string; body: Record<string, unknown> | null }>(
+      `SELECT t.id, v.rev,
+        CASE WHEN ($2::jsonb ->> t.id) IS DISTINCT FROM v.rev THEN to_jsonb(t) END AS body
+       FROM tickets t CROSS JOIN LATERAL (SELECT t.xmin::text || '/' || t.ctid::text AS rev) v
+       WHERE project_id=$1 AND NOT(mandate ? 'trashed') ORDER BY created_at DESC`,
+      [projectId, JSON.stringify(revisions)],
     )
-    return rows.map(r => this.parseTicket(r))
+    const next = new Map<string, { rev: string; ticket: TicketRow }>()
+    const result = rows.map(({ id, rev, body }) => {
+      const ticket = body ? this.parseTicket(body) : prior!.get(id)!.ticket
+      next.set(id, { rev, ticket })
+      return ticket
+    })
+    this.snapshots.delete(projectId)
+    if (this.snapshots.size >= 8) this.snapshots.delete(this.snapshots.keys().next().value!)
+    if (next.size <= 2000) this.snapshots.set(projectId, next)
+    return result
   }
 
   async getTicket(projectId: string, id: string): Promise<TicketRow | null> {

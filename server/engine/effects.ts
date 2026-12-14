@@ -15,8 +15,18 @@ export class Effects {
     private engine: Engine,
   ) {}
 
+  private inboxFlush?: { at: number; promise: Promise<number> }
+  // A burst of agents checking mail shares one sweep. Writes still schedule their own sweep immediately.
+  flushInbox() {
+    if (!this.inboxFlush || Date.now() - this.inboxFlush.at >= 2000) {
+      this.inboxFlush = { at: Date.now(), promise: this.processDue() }
+    }
+    return this.inboxFlush.promise
+  }
+
   /** 处理到期副作用；串行化：并发调用依序各跑一轮，返回各自处理的行数。 */
   async processDue(limit = 50): Promise<number> {
+    this.inboxFlush = undefined
     const run = this.chain.catch(() => 0).then(() => this.runOnce(limit))
     this.chain = run.catch(() => 0)
     return run

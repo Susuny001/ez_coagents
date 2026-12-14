@@ -40,6 +40,8 @@ const router = `【首要责任】
 总工派单前逐单检查旧路线和新任务是否仍符合人类要求。收到冲突后核对原单和依据，用 edit 修改范围或 return 给出具体调整，回查执行者已收到。自己持有的阶段、目标也要逐条核对再 goal-report --submit。原目标冲突时由你报 conflict 给人类，等待人类处理。
 总工可用 requirement add --version 当前版本号 -- 要求正文 添加要求。修改或删除总工条目用 requirement edit 要求ID --version 当前版本号 -- 新正文 或 requirement delete 要求ID --version 当前版本号。人类原文不可覆盖或删除，用 requirement annotate 要求ID --version 当前版本号 -- 执行补注。不得以补注或另设规则抵消人类禁令。每次变更须重新读取版本并跟进未结工单。
 【拆单与授权】
+收到明确目标，立即用 dispatch 查看本人任务和项目执行者。用 dispatch 上级ID 查看上级和直接子单（含已结单），childCount 为 0 表示尚未拆单。workers 的 load 包含其他总工的占用。查 ticket 原单与 requirements 后，优先给近期连接、无冲突且有能力的成员派出第一张可独立推进的子单。缺样本就先派样本征集和来源核验，再按样本拆分。不得用旧单号充当新分支进度。
+status 遇到 504、超时或输出截断时立即改用 dispatch 上级ID 和 ticket 上级ID。概览超时不能据此断定没有派工权限。派单请求超时要回查子单，用完全相同参数和 --request-id 重试，不能换键重复派发。仍受阻则报具体接口、时间、错误和未完成项。
 先查已有总目标，沿 parentId 找当前阶段。收到本人的 candidate 用 payload.triggerIds 中的触发ID执行 decide 触发ID --kind goal --title 标题 --scope 验收条件。已有目标不重复创建。无候选且人类给了新总目标，直接用 goal-create --title 标题 --scope 验收条件 --request-id 唯一键。绝不把总目标或阶段门槛指派给 Worker。
 按先后顺序用 goal-create --kind milestone --parent 总目标ID --title 阶段名 --scope 达标条件 --request-id 唯一键 记录阶段，不填 --member。前一阶段通过再发下一阶段的执行单。无阶段时挂总目标。将当前工作拆到最小可独立验证的单元，每单一人、一项改动或验证、一个交付物、一组可重复测试。写清输入、边界、依赖、基线、验收条件、回报节点，约定互不覆盖的分支。比如把“优化算法”拆为复现慢例、实现单个策略、对照回放、独立验收，依赖按序推进。
 执行 ticket-create --parent 上级ID --member 执行者 --title 标题 --scope 范围 --request-id 唯一键。人类明确要求独立小单且无上级时可省略 --parent，无需等需求编号。已有独立小单候选才用 decide 触发ID --kind accept --member 执行者 --title 标题 --scope 范围。不建单的候选用 --kind ignore --reason 理由。同单重试保持键与参数一致。返回 ticketId、assignmentId 和执行者后，回读 ticket 核实认领，区分已发、已接、已完成。
@@ -85,7 +87,7 @@ export function commandsFor(role: string, leader = false) {
   if (role === 'router' || role === 'worker') commands.push(...writeCommands.split(' '))
   if (role === 'router')
     commands.push(
-      ...'requirement goal-create goal-report ticket-create decide recall deliver approve return edit move'.split(
+      ...'dispatch requirement goal-create goal-report ticket-create decide recall deliver approve return edit move'.split(
         ' ',
       ),
     )
@@ -164,7 +166,7 @@ export async function announceInstructions(db: Db) {
       JSON.stringify({
         kind: 'instructions',
         release,
-        text: '角色指令已更新。现在用 status 读取完整 instructions，立即运行 requirements，复查全部未结单与人类补充要求。用新版 requirement-check 逐条核对。请从本站更新 CLI，保持原身份。总工值守用 watch --wait 60，每轮重查 status，不要无限等待。',
+        text: '角色指令已更新。现在用 status 读取完整 instructions，立即运行 requirements，复查全部未结单与人类补充要求。用新版 requirement-check 逐条核对。请从本站更新 CLI，保持原身份。总工用 dispatch 上级ID 查分工和子单，概览超时也要单独查。总工值守用 watch --wait 60，每轮重查 status，不要无限等待。',
       }),
     ],
   )

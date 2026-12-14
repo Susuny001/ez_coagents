@@ -1,5 +1,6 @@
 /** 极简 HTTP 路由框架：路由表 + JSON 体 + Cookie。零运行时依赖。 */
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { gzip } from 'node:zlib'
 import { createServer } from 'node:http'
 
 export interface Ctx {
@@ -60,8 +61,15 @@ export class App {
       },
       json(data, status = 200) {
         const bodyText = JSON.stringify(data)
+        const compress = method === 'GET' && bodyText?.length >= 4096 &&
+          req.headers['accept-encoding']?.split(',').some(item => /^gzip(?:\s*;\s*q=(?:1(?:\.0*)?|0?\.\d*[1-9]\d*))?$/i.test(item.trim()))
+        if (compress) {
+          res.setHeader('Content-Encoding', 'gzip')
+          res.setHeader('Vary', 'Accept-Encoding')
+        }
         res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...(setCookies.length > 0 ? { 'Set-Cookie': setCookies } : {}) })
-        res.end(bodyText)
+        if (compress) gzip(bodyText, { level: 3 }, (err, bytes) => err ? res.destroy(err) : res.end(bytes))
+        else res.end(bodyText)
       },
       text(data, status = 200, contentType = 'text/plain; charset=utf-8') {
         res.writeHead(status, { 'Content-Type': contentType, 'Cache-Control': 'no-store', ...(setCookies.length > 0 ? { 'Set-Cookie': setCookies } : {}) })

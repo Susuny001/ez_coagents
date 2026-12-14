@@ -51,7 +51,7 @@ async function authenticate(db: Db, ctx: Ctx): Promise<AgentCtx | null> {
      WHERE a.status='active' AND NOT m.suspended AND a.token_hash=$1
    ), seen AS (
      UPDATE agents SET last_seen_at=now() WHERE id IN (SELECT id FROM identity)
-       AND (last_seen_at IS NULL OR last_seen_at<now()-interval '30 seconds') RETURNING project_id
+       AND (last_seen_at IS NULL OR last_seen_at<now()-interval '90 seconds') RETURNING project_id
    ), changed AS (
      UPDATE projects SET version=version+1 WHERE id IN (SELECT project_id FROM seen)
    ) SELECT * FROM identity`,[digest])
@@ -134,6 +134,47 @@ export function registerAgentApi(app: App, deps: AgentApiDeps): void {
     }
     await db.query('UPDATE projects SET version=version+1 WHERE id=$1',[a.projectId])
     ctx.json({ ok: true, agent: a.name, role: a.role, at: nowIso() })
+  })
+
+  // Keep dispatch independent of project history, scoring, patrol and the effects queue.
+  app.get('/api/v1/agent/dispatch', async (ctx) => {
+    const a = await guard(ctx)
+    if (!a) return
+    if (a.role !== 'router') return ctx.json({ error: '仅总工可查看派工清单' }, 403)
+    const parent = ctx.query.get('parent') || null
+    const [snapshot] = await db.query<{
+      paused: boolean
+      workers: { name: string; recent: boolean; load: string[] }[]
+      tasks: { id: string; parentId?: string; ended?: string }[]
+    }>(
+      `WITH work AS (
+         SELECT id,title,mandate->>'router' AS router,mandate->>'parentId' AS parent,
+           mandate->>'kind' AS kind,ended->>'outcome' AS outcome,latest_report->>'state' AS report,
+           CASE WHEN NOT (mandate ? 'kind') THEN assignments->-1 END AS assignee
+         FROM tickets WHERE project_id=$1 AND NOT (mandate ? 'trashed')
+           AND (ended IS NULL OR id=$3 OR mandate->>'parentId'=$3)
+       ) SELECT coalesce(settings->>'paused'='true',false) AS paused,
+         coalesce((SELECT jsonb_agg(jsonb_build_object(
+           'name',a.name,'recent',coalesce(a.last_seen_at>now()-interval '10 minutes'
+             AND (a.session_ended_at IS NULL OR a.last_seen_at>a.session_ended_at),false),
+           'load',ARRAY(SELECT id FROM work WHERE outcome IS NULL AND assignee->>'member'=a.name
+              AND assignee->>'state' IN ('pending','running'))) ORDER BY a.name)
+           FROM agents a JOIN members m ON m.id=a.member_id
+           WHERE a.project_id=$1 AND a.status='active' AND a.role='worker' AND NOT m.suspended),'[]') AS workers,
+         coalesce((SELECT jsonb_agg(jsonb_build_object('id',id,'title',title,'parentId',parent,
+           'kind',coalesce(kind,'work'),'member',assignee->>'member','assignment',assignee->>'state',
+           'report',report,'ended',outcome) ORDER BY id)
+           FROM work WHERE router=$2 AND ($3::text IS NULL OR id=$3 OR parent=$3)),'[]') AS tasks
+       FROM projects WHERE id=$1`,
+      [a.projectId, a.name, parent],
+    )
+    if (parent && !snapshot.tasks.some((t) => t.id === parent))
+      return ctx.json({ error: '找不到你负责的上级工单，请用 dispatch 查看本人任务' }, 404)
+    ctx.json({
+      ok: true, router: a.name, ...snapshot,
+      childCount: parent ? snapshot.tasks.filter((t) => t.parentId === parent).length : undefined,
+      next: '核对 ticket 和 requirements，确认可派后用 ticket-create --parent 上级ID --member 成员名 --title 标题 --scope 范围 --request-id 唯一键。load 含其他总工的任务，recent 仅代表最近连接。',
+    })
   })
 
   /** 概览：成员身份、项目规则、历史上下文。 */
@@ -246,7 +287,7 @@ export function registerAgentApi(app: App, deps: AgentApiDeps): void {
   app.get('/api/v1/agent/inbox', async ctx => {
     const a = await guard(ctx)
     if (a == null) return
-    await effects.processDue()
+    await effects.flushInbox()
     const rows = await db.query(
       `SELECT id, kind, payload, created_at FROM agent_messages WHERE agent_id = $1 AND read_at IS NULL
         ORDER BY CASE WHEN payload->>'kind'='requirements' THEN -1 WHEN kind IN ('candidate','assignment','dm','input','comment') THEN 0

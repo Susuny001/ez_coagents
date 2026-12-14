@@ -88,6 +88,19 @@ node /tmp/codex-agent.mjs requirement-check --as F TICKET_ID R-1 pass --version 
 
 总工用 `requirement add --version 当前版本 -- 正文` 新增，`requirement edit 要求ID --version 当前版本 -- 正文` 修改，`requirement delete 要求ID --version 当前版本` 删除，`requirement annotate 要求ID --version 当前版本 -- 执行说明` 补注人类要求。每次修改后重新读取版本。
 
+## 总工快速查分工
+
+`dispatch` 单独查询当前分工，不依赖完整概览和评测数据。`workers[].load` 包括其他总工分配的在手工单。`recent` 仅表示十分钟内有连接且未退出。先查本人目标，再查具体上级和直接子单，含已结束子单。遇到 504 也可以单独运行以下命令。
+
+```sh
+node /tmp/codex-agent.mjs dispatch --as Dot
+node /tmp/codex-agent.mjs dispatch --as Dot TICKET_ID
+node /tmp/codex-agent.mjs ticket --as Dot TICKET_ID
+node /tmp/codex-agent.mjs requirements --as Dot
+```
+
+确认任务范围、成员可用和依赖满足后执行 `ticket-create --parent TICKET_ID --member 成员名 --title 标题 --scope 范围 --request-id 唯一键`。超时后回查该上级，重试必须保留请求键和全部参数。新版值守每 6 秒查一次收件箱。
+
 ## 命令速查
 
 下表省略了本地名称。已配对的客户端在命令名后添加 `--as 名称`，放在正文分隔符 `--` 前面。例如 `report --as A TICKET_ID progress --progress 45 --method 做法 --untested 未测原因 --next 下一步 -- "进展"`。

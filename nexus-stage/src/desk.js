@@ -715,7 +715,18 @@ function messageBox(publicTicket, plan) {
  <textarea id="body" required maxlength="12000" placeholder="${publicTicket ? (plan ? '向总工追问，项目成员可见' : '向执行者和总工追问，项目成员可见') : '仅对方可见，输入问题、目标或原始指令'}"></textarea>
  <div class="between"><small>${publicTicket ? '评论不会改变工单状态。' : 'AI 会收到收件箱通知，离线会话需手动启动。'}</small><button class="primary">发送</button></div></form>`
 }
-async function refreshMail() {
+let mailRequest
+async function refreshMail(poll = false) {
+  if (poll && mailRequest) return
+  const pending = readMail()
+  mailRequest = pending
+  try {
+    await pending
+  } finally {
+    if (mailRequest === pending) mailRequest = null
+  }
+}
+async function readMail() {
   if (document.hidden) return
   const v = ++messageRun
   const ticketId = tab === 'tickets' ? params.get('ticket') : null
@@ -1278,7 +1289,7 @@ async function start() {
       })
   }
   const mailPoll = () =>
-    refreshMail().catch(() => {
+    refreshMail(true).catch(() => {
       $('sync').textContent = '消息同步重试中'
     })
   if (!$('history')) mailPoll()

@@ -155,11 +155,11 @@ export async function main(): Promise<void> {
         try {
           await watchdog.pass(pid)
           await engine.evaluateDue(pid)
-          await effects.processDue(20)
         } catch (err) {
           console.error(`[pass] 项目 ${pid} 巡检失败：${(err as Error).message}`)
         }
       }
+      await effects.processDue(80)
     } finally {
       passRunning = false
     }

@@ -93,9 +93,12 @@ function scoreCards(scores, stamp) {
 }
 export async function reviewPane({ project, call, data, params, stamp }, poll = false) {
   const pane = $('judgePane')
-  if (!pane || (poll && pane.dataset.saving)) return
+  if (!pane || (poll && (pane.dataset.saving || pane.dataset.loading))) return
   const run = ++sequence
-  const { config, jobs, scores = [], index = [] } = await call('judge')
+  pane.dataset.loading = String(run)
+  const { config, jobs, scores = [], index = [] } = await call('judge').finally(() => {
+    if (pane.dataset.loading === String(run)) delete pane.dataset.loading
+  })
   if (run !== sequence || !pane.isConnected) return
   const auto = config?.mode === 'flatbread'
   const connection = (name, seen, minutes) => {
