@@ -1,3 +1,4 @@
+import { gate, type Requirements } from './requirements.js'
 import type { TicketRow } from './types.js'
 import { isoOf } from '../util.js'
 
@@ -12,12 +13,12 @@ export type RosterEntry = {
 
 // Read from canonical tickets, not from the ephemeral unread queue. A heartbeat
 // is evidence of a connection only. Project-wide load avoids double booking.
-export function routerDuty(router: string, tickets: TicketRow[], roster: RosterEntry[]) {
+export function routerDuty(router: string, tickets: TicketRow[], roster: RosterEntry[], rules?: Requirements) {
   const work = tickets.filter((t) => !t.ended && !t.mandate.kind)
   const stateOf = (t: TicketRow) => {
     const a = t.assignments.at(-1)
     const state = t.latest_report?.state
-    if (state === 'ready') return 'review'
+    if (state === 'ready') return rules && gate(t, rules).state === 'stale' ? 'help' : 'review'
     if (
       !a ||
       a.state === 'ended' ||
@@ -48,6 +49,7 @@ export function routerDuty(router: string, tickets: TicketRow[], roster: RosterE
       member: t.assignments.at(-1)?.member,
       reportAt: t.latest_report?.at,
       reason:
+        (rules && gate(t, rules).state === 'stale' && '要求或范围变化，请执行者重新核对并提交') ||
         t.assignments.at(-1)?.recoveryNote ||
         t.delivery?.error ||
         t.latest_report?.question ||

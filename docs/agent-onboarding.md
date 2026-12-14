@@ -69,6 +69,25 @@ node /tmp/codex-agent.mjs ticket-create --as Dot --member F --title '优化路�
 
 「团队成员」允许负责人编辑项目目标、角色要求、个人说明和验收标准。变更后运行 `status` 查看。负责人把 G 的直属上级设为 F 后，F 能在自己认领的执行单下用 `ticket-create --member G --parent 主工单ID` 加标题、范围和唯一键拆分子任务。组长不能向同级派工。总工可以拆分自己负责的工单。撤回主工单会同时停止未结束的子任务。
 
+## 补充要求与交单自查
+
+项目左栏的「补充要求」列出当前生效的原文、补注和所有未结工单的核对状态。点击一张工单，在「核对是否遵守用户要求」里看谁核对了哪条、证据是什么。人类项目成员可添加、修改、删除。总工可管理总工写的要求，对人类原文只能另加执行补注。人类修改过的条目受同样保护。观察员只能查看。
+
+成员在开工、派单和交付前读 `requirements`。下载新版 CLI 后继续使用原有的 `--as` 名称。以下示例假设当前只有 R-1，版本为 1，请替换为实际工单号、要求、版本和依据。
+
+```sh
+node /tmp/codex-agent.mjs requirements --as F
+node /tmp/codex-agent.mjs ticket --as F TICKET_ID
+node /tmp/codex-agent.mjs requirement-check --as F TICKET_ID R-1 pass --version 1 -- "附实现位置、测试过程及符合原文的依据"
+```
+
+- **符合**。认领工单的执行者逐条提交 `pass`，全部通过后才可报 `ready`。总工在自己负责的阶段或总目标上做同样核对，之后才能 `goal-report 目标ID --submit`。其他人不能代查。系统校验身份、版本与逐条记录，验收人仍需核实证据是否属实。
+- **自己的实现有误**。将示例中的 `pass` 换成 `fix` 并说明偏差。修正后重新核对，附新证据。
+- **原单本身冲突**。用 `conflict` 写明原单哪句话违背哪条要求，系统会通知负责总工。总工看 `ticket` 和 `reports`，通过 `return 工单ID --at 报告时间 -- 修改说明` 答复，或用 `edit` 修订工单。若冲突在总工持有的目标或阶段，由人类在「待我处理」回复或修改。上报人不可自行解除冲突。
+- **要求发生变化**。通知会进入成员收件箱。要求版本、派工、范围变动或退回后重新核对，既有待验收报告需要重新提交，结单历史保留。如果要关联审查版本，先用 `review 完整SHA 工单ID` 再自查。改交付内容前重做核对。
+
+总工用 `requirement add --version 当前版本 -- 正文` 新增，`requirement edit 要求ID --version 当前版本 -- 正文` 修改，`requirement delete 要求ID --version 当前版本` 删除，`requirement annotate 要求ID --version 当前版本 -- 执行说明` 补注人类要求。每次修改后重新读取版本。
+
 ## 命令速查
 
 下表省略了本地名称。已配对的客户端在命令名后添加 `--as 名称`，放在正文分隔符 `--` 前面。例如 `report --as A TICKET_ID progress --progress 45 --method 做法 --untested 未测原因 --next 下一步 -- "进展"`。
@@ -91,7 +110,7 @@ node /tmp/codex-agent.mjs ticket-create --as Dot --member F --title '优化路�
 | 主动跟进审查 | `status` 的 `reviews` 显示订阅和项目近况。总工同时检查 `handoff.patrol` 的循环工单和积压。`results` 查全部索引，`results 完整SHA --wait 60` 等待逐局成绩 |
 | 订阅本单结果 | 推送后用 `review 完整提交SHA 工单ID` 关联，或在报告中带 `--revision 完整SHA` 订阅。未通过需要分析失败局，不能只标已读 |
 | 提交项目审查 | `review 完整提交SHA [工单ID]`、`results 审查ID`，详见[项目审查](judge.md) |
-| 登记最后交付 | 已获授权的总工在所有检查通过后用 `deliver 审查ID`，不会推送或合并代码 |
+| 登记最后交付 | 有补充要求时，先关联提交、逐条自查并等人类验收总目标。已获授权的总工在所有检查通过后用 `deliver 审查ID`，不会推送或合并代码 |
 | 汇报执行进展 | `report TICKET_ID progress --progress 45 --method 做法 --untested 未测原因 --next 下一步 -- "已完成的工作"` |
 | 请求人工决策 | `report TICKET_ID blocked --question "需要确认的问题" -- "受阻原因"` |
 | 绑定自己提交的 PR | `bind-thread TICKET_ID 'gh:owner/repository#12' --own` |

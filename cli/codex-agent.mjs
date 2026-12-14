@@ -48,7 +48,7 @@ import {
   readdirSync,
 } from 'node:fs'
 import { randomBytes } from 'node:crypto'
-const VERSION = '4.2.0'
+const VERSION = '4.3.0'
 
 function env(name, fallback) {
   const v = process.env[name]
@@ -272,6 +272,7 @@ async function main() {
     }
     if (
       [
+        '--version',
         '--target',
         '--method',
         '--test',
@@ -372,6 +373,8 @@ async function main() {
 讨论   discussion 回看最近 50 条 | message -- 公开内容（不派工）
 私信   dm 名字 -- 正文 | messages [名字] | reply 消息ID -- 正文
 工单   comment 工单ID -- 正文 | comments 工单ID | reports 工单ID
+要求   requirements 查看最新要求 | 总工 requirement add|edit|annotate|delete [要求ID] --version 版本号 -- 正文
+自查   requirement-check 工单ID 要求ID pass|fix|conflict --version 版本号 -- 证据或原因。逐项核对后才可 ready 或 goal-report --submit
 审查   review 完整提交SHA [工单ID] | results [审查ID或完整SHA] [--wait 秒] | deliver 审查ID
 反馈   connect 和 status 自动返回 reviews。review 带工单号会订阅成绩，report --revision 完整SHA 也会订阅。\n巡检   results 的 index 列出当前全部检查，jobs 只含最近 30 条详情。总工每轮查 handoff.patrol，补审留证，已有结果不重复送审。
 其他   bind-thread | read | handback | state | heartbeat | exit，完整参数见文件头`)
@@ -399,6 +402,34 @@ async function main() {
             parentId: opt('--parent'),
             title: opt('--title'),
             scope: opt('--scope'),
+          })
+        ).json,
+      )
+      break
+    case 'requirements':
+      out((await api('/agent/requirements')).json)
+      break
+    case 'requirement':
+      out(
+        (
+          await api('/agent/requirements', {
+            action: positional[0],
+            id: positional[1],
+            version: Number(opt('--version')),
+            text: freeText(),
+          })
+        ).json,
+      )
+      break
+    case 'requirement-check':
+      out(
+        (
+          await api('/agent/requirement-check', {
+            ticketId: positional[0],
+            id: positional[1],
+            decision: positional[2],
+            version: Number(opt('--version')),
+            note: freeText(),
           })
         ).json,
       )

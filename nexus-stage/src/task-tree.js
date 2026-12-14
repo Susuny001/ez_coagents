@@ -1,3 +1,4 @@
+import { checkBadge } from './requirements.js'
 import { $, escape as e, handle, icon, message } from '../../web/ui.js'
 import './task-tree.css'
 
@@ -61,7 +62,7 @@ export function tree({ list, ticketLink, stage, root, owner }) {
  <div class="tw-line ${t.kind || ''}" style="--depth:${Math.min(depth, 8)}">
  <input aria-label="选择 ${e(t.title)}" type="checkbox" data-check="${e(t.id)}">
  <div class="tw-title">${subs.length ? `<button class="tw-fold" aria-label="展开或收起 ${e(t.title)}" aria-expanded="${!folded.has(t.id)}" data-fold="${e(t.id)}">${icon('chevron')}</button>` : '<i class="tw-leaf"></i>'}
- <a href="${e(ticketLink(t))}" title="${e(t.title)}"><b><em>${label}</em>${e(t.title)}</b><small>${e(hint)}</small></a></div>
+ <a href="${e(ticketLink(t))}" title="${e(t.title)}"><b><em>${label}</em>${e(t.title)}</b><small>${t.ended ? '' : checkBadge(t)}${e(hint)}</small></a></div>
  <span class="tw-owner" title="${e(name)}">${e(name || '未指定')}</span>
  <span class="tw-progress">${value != null ? `<progress max="100" value="${Number(value)}"></progress>${subs.length ? done + '/' + subs.length + ' 通过' : value + '%'}` : subs.length ? '' : '—'}</span>
  <div class="tw-stage">${locked ? '<span class="chip gray">等待前序</span>' : stage(t)}</div>${actions(t)}</div>

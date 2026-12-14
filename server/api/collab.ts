@@ -1,3 +1,4 @@
+import { changeRequirement, requirements, type RuleChange, type CheckInput } from '../engine/requirements.js'
 import { registerSchedules } from './schedules.js'
 import type { Db } from '../db.js'
 import type { App, Ctx } from './http.js'
@@ -10,6 +11,26 @@ export type Resolve = (ctx: Ctx) => Promise<Actor | null>
 
 export function registerCollab(app: App, db: Db, engine: Engine, resolve: Resolve, base: string) {
   registerJudge(app, db, resolve, base)
+  app.get(base + '/requirements', async (ctx) => {
+    const a = await resolve(ctx)
+    if (!a) return
+    const [p] = await db.query<{ settings: Record<string, unknown> }>('SELECT settings FROM projects WHERE id=$1', [
+      a.projectId,
+    ])
+    ctx.json({ ok: true, ...requirements(p.settings) })
+  })
+  app.post(base + '/requirements', async (ctx) => {
+    const a = await resolve(ctx)
+    if (!a) return
+    const result = await changeRequirement(db, a.projectId, a, readBody<RuleChange>(ctx))
+    ctx.json(result, result.ok ? 200 : 400)
+  })
+  app.post(base + '/requirement-check', async (ctx) => {
+    const a = await resolve(ctx)
+    if (!a) return
+    const result = await engine.checkRequirement(a.projectId, a, readBody<CheckInput>(ctx))
+    ctx.json(result, result.ok ? 200 : 400)
+  })
   app.post(base + '/ticket-create', async (ctx) => {
     const a = await resolve(ctx)
     if (!a) return
@@ -223,7 +244,11 @@ export function registerCollab(app: App, db: Db, engine: Engine, resolve: Resolv
       await tx.query(
         `INSERT INTO agent_messages(project_id,agent_id,kind,payload)
          SELECT project_id,id,'notice',$3 FROM agents WHERE project_id=$1 AND id=ANY($2)`,
-        [a.projectId, affected, JSON.stringify({ text: '岗位、上下级或指令已更新，请用 status 重新读取身份与权限。' })],
+        [
+          a.projectId,
+          affected,
+          JSON.stringify({ text: '岗位、上下级或指令已更新，请用 status 重新读取身份与权限。' }),
+        ],
       )
       await tx.query('UPDATE projects SET version=version+1 WHERE id=$1', [a.projectId])
       return true

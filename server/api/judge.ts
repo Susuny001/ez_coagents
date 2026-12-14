@@ -1,3 +1,5 @@
+import { readRequirements } from '../engine/requirements.js'
+import { lockTree } from '../engine/work.js'
 import { digest } from '../engine/feedback.js'
 import { reviewIndex } from '../engine/schedules.js'
 import { verifiedJudge } from './judge-identity.js'
@@ -10,6 +12,15 @@ import type { Db } from '../db.js'
 import { hashId } from '../util.js'
 import { algorithmChecks, submitReview, notifyReview, type Rule } from '../engine/review.js'
 
+// Both the live review list and the commit-time check use the same goal, rule version and SHA.
+const approvedGoal = `EXISTS (
+  SELECT 1 FROM review_links l JOIN tickets t ON t.id=l.ticket_id
+  WHERE l.run_id=r.id AND t.project_id=r.project_id AND t.mandate->>'kind'='goal'
+    AND NOT(t.mandate ? 'trashed') AND t.ended->>'outcome'='approved'
+    AND t.latest_report->>'requirementsVersion'=$3 AND t.latest_report->'evidence'->>'revision'=r.revision
+    AND ($4::boolean OR t.mandate->>'router'=$5)
+)`
+
 function aggregate(checks: { status: string }[]) {
   const states = checks.map((c) => c.status)
   if (states.length && states.every((s) => s === 'passed')) return 'passed'
@@ -21,12 +32,14 @@ export function registerJudge(app: App, db: Db, resolve: Resolve, base: string) 
     const a = await resolve(ctx)
     if (!a) return
     const [config] = await db.query(
-      `SELECT mode,checks,generation,last_seen,auto_push,github_runner,github_seen,token_hash IS NOT NULL AS connected
-   FROM review_profiles WHERE project_id=$1`,
+      `SELECT mode,checks,generation,last_seen,auto_push,github_runner,github_seen,token_hash IS NOT NULL AS connected,
+     CASE WHEN p.settings#>'{requirements,items,0}' IS NOT NULL
+       THEN p.settings#>>'{requirements,version}' END AS "requirementsVersion"
+   FROM review_profiles JOIN projects p ON p.id=project_id WHERE project_id=$1`,
       [a.projectId],
     )
     const runs = await db.query<{ checks: Parameters<typeof digest>[0][] }>(
-      `SELECT r.*,
+      `SELECT r.*, ($3::text IS NULL OR ${approvedGoal}) AS "goalApproved",
     (SELECT jsonb_agg(jsonb_build_object('id',c.id,'title',c.title,'question',c.question,
       'threshold',c.threshold,'status',c.status,'results',c.results,'finishedAt',c.finished_at) ORDER BY position)
       FROM review_checks c WHERE c.run_id=r.id) AS checks,
@@ -37,7 +50,7 @@ export function registerJudge(app: App, db: Db, resolve: Resolve, base: string) 
         AND m.payload->>'runId'=r.id::text GROUP BY a.id) t) AS recipients
     FROM review_runs r WHERE project_id=$1 AND ($2::text IS NULL OR r.id::text=$2 OR r.revision=$2)
       ORDER BY created_at DESC LIMIT CASE WHEN $2::text IS NULL THEN 30 ELSE 1 END`,
-      [a.projectId, ctx.query.get('id')],
+      [a.projectId, ctx.query.get('id'), config?.requirementsVersion ?? null, !!a.owner || a.role !== 'router', a.name],
     )
     ctx.json({
       ok: true,
@@ -74,6 +87,18 @@ export function registerJudge(app: App, db: Db, resolve: Resolve, base: string) 
     if (!a.owner && a.role !== 'router') return ctx.json({ error: '仅项目负责人和总工可登记最终交付' }, 403)
     const { id } = readBody<{ id: string }>(ctx)
     const result = await db.tx(async (tx) => {
+      await lockTree(tx, a.projectId)
+      const rules = await readRequirements(tx, a.projectId)
+      if (
+        rules.items.length &&
+        !(
+          await tx.query(
+            `SELECT 1 FROM review_runs r WHERE r.project_id=$1 AND r.id::text=$2 AND ${approvedGoal}`,
+            [a.projectId, id, String(rules.version), !!a.owner, a.name],
+          )
+        ).rowCount
+      )
+        return { blocked: true }
       const p = (
         await tx.query('SELECT generation,checks FROM review_profiles WHERE project_id=$1 FOR UPDATE', [
           a.projectId,
@@ -93,6 +118,11 @@ export function registerJudge(app: App, db: Db, resolve: Resolve, base: string) 
         await notifyReview(tx, a.projectId, run.id, '最终交付', 'delivered', a.name + ' 已登记 ' + run.revision)
       return run
     })
+    if (result?.blocked)
+      return ctx.json(
+        { error: '请先在负责的总目标关联本版本，核对最新用户要求后带 --run 提交，由人类验收通过再登记' },
+        409,
+      )
     ctx.json(
       result
         ? { ok: true, ...result }

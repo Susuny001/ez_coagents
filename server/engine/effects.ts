@@ -87,7 +87,7 @@ export class Effects {
             channels: t.channels,
             originText: t.inputs[0]?.text ?? t.title,
             brief:
-              '仅你是执行者。先 ack 派工ID 再 ticket 工单ID，用 status 核对 instructions。未完成报 progress 或 blocked，交齐做法、测试、证据与下一步才可 ready。继续值守并处理总工退回。',
+              '仅你是执行者。先 ack 派工ID 再 ticket 工单ID，用 status 核对 instructions。执行前查 requirements，原单冲突用 requirement-check 报 conflict。未完成报 progress 或 blocked，交齐证据且核对所有强制要求后才可 ready。继续值守并处理总工退回。',
             at: nowIso(),
           })
           a.launches++

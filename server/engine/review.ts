@@ -114,7 +114,10 @@ export async function submitReview(
       )
       if (updated.rowCount) {
         await tx.query(
-          "UPDATE tickets SET latest_report=NULL,updated_at=now() WHERE id=$1 AND latest_report->>'state'='ready'",
+          `UPDATE tickets SET latest_report=CASE WHEN latest_report->>'state'='ready' THEN NULL ELSE latest_report END,
+           mandate=CASE WHEN mandate ? 'requirementCheck' AND NOT EXISTS (
+             SELECT 1 FROM jsonb_each(mandate->'requirementCheck'->'results') r WHERE r.value->>'decision'='conflict')
+             THEN mandate-'requirementCheck' ELSE mandate END,updated_at=now() WHERE id=$1`,
           [ticketId],
         )
         await tx.query("INSERT INTO events(project_id,kind,payload) VALUES ($1,'review.created',$2)", [

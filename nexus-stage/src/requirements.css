@@ -1,0 +1,138 @@
+.req-pill {
+  display: inline-flex;
+  align-items: center;
+  font-weight: 600;
+  font-size: 12px;
+  border-radius: 6px;
+  padding: 4px 9px;
+  line-height: 1.45;
+  white-space: nowrap;
+  background: #edf1f8;
+  color: #52617d;
+}
+.req-conflict {
+  background: #fff0ed;
+  color: #b33125;
+}
+.req-passed {
+  background: #def7ed;
+  color: #03654a;
+}
+.req-human {
+  background: #eae9ff;
+  color: #4635ba;
+}
+.req-router {
+  background: #e8f1ff;
+  color: #215cab;
+}
+.req-fix,
+.req-stale {
+  background: #fff3db;
+  color: #935500;
+}
+.req-rule,
+.req-evidence {
+  border-top: 1px solid #e6ebf6;
+  padding: 17px 0 6px;
+  margin-top: 16px;
+}
+.req-rule .row,
+.req-rule .between,
+.req-check .between {
+  flex-wrap: wrap;
+}
+.req-rule .row {
+  gap: 9px;
+}
+.req-rule button {
+  min-height: 32px;
+  padding: 4px 11px;
+  font-size: 13px;
+}
+.req-text,
+.req-proof p,
+.req-subnote {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.75;
+  margin: 10px 0;
+}
+.req-info,
+.req-proof,
+.req-subnote {
+  border-radius: 10px;
+  background: #f5f7fc;
+  padding: 12px 14px;
+  color: #45577a;
+  font-size: 14px;
+}
+.req-info {
+  display: flex;
+  gap: 9px;
+  line-height: 1.6;
+  align-items: flex-start;
+}
+.req-info svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+.req-proof p {
+  margin: 4px 0;
+}
+.req-check .sub,
+.req-set .sub {
+  margin-top: 10px;
+}
+.req-queue .tabs {
+  margin: 15px 0 10px;
+}
+.req-row {
+  display: grid;
+  align-items: center;
+  grid-template-columns: 90px minmax(0, 1fr) auto 18px;
+  gap: 14px;
+  padding: 14px 0;
+  border-top: 1px solid #e6ebf6;
+}
+.req-row:hover b {
+  color: #5146de;
+}
+.req-row .req-pill {
+  justify-self: start;
+}
+.req-row small,
+.req-row b {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.req-row small {
+  margin-top: 3px;
+}
+.tw-title .req-pill {
+  margin-right: 6px;
+  font-size: 11px;
+  line-height: 1.2;
+  padding: 2px 5px;
+}
+@media (max-width: 640px) {
+  .req-rule .between {
+    gap: 8px;
+  }
+  .req-row {
+    grid-template-columns: 78px minmax(0, 1fr) 18px;
+    gap: 5px;
+  }
+  .req-row > small {
+    display: none;
+  }
+  .req-check .between {
+    gap: 8px;
+  }
+  .req-row b {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}

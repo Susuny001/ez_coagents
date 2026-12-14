@@ -28,7 +28,8 @@ function checkView(check, owner, active) {
 
 function runView(job, config, project, stamp, primary) {
   const active = job.generation === config.generation
-  const available = job.status === 'passed' && active && !job.delivered_at
+  const tested = job.status === 'passed' && active && !job.delivered_at
+  const available = tested && job.goalApproved
   const count = job.checks.filter((c) => c.status === 'passed').length
   return `<section class="card rv-run">
   <div class="between"><h2>${primary ? '最近送审' : '历史版本'} · ${count}/${job.checks.length} 项通过</h2>
@@ -40,7 +41,7 @@ function runView(job, config, project, stamp, primary) {
   <footer class="between">${
     job.delivered_at
       ? `<p>${e(job.delivered_by)} 已登记交付 · ${stamp(job.delivered_at)}</p>`
-      : `<small>${!active ? '请按新规则重新送审' : available ? '全部通过，可登记这个版本。' : job.status === 'failed' ? '请修改后送审新版本。' : '所有检查通过后可登记交付。'}</small>
+      : `<small>${!active ? '请按新规则重新送审' : available ? '全部通过，可登记这个版本。' : tested ? '测试通过，待总工关联该版本、逐条核对并通过人类终验。' : job.status === 'failed' ? '请修改后送审新版本。' : '所有检查通过后可登记交付。'}</small>
     ${active && job.checks.some((c) => c.status === 'error') ? `<button data-retry-check="${e(job.revision)}">重试异常项</button>` : ''}
     ${project.owner ? `<button class="primary" data-deliver="${e(job.id)}" ${available ? '' : 'disabled'}>登记最终交付</button>` : ''}`
   }
@@ -135,6 +136,9 @@ export async function reviewPane({ project, call, data, params, stamp }, poll = 
   const latest = current[0]
   const prior = jobs.filter((j) => j !== latest)
   const results =
+    (config?.requirementsVersion
+      ? `<section class="card"><b>登记前须通过人类终验</b><p class="sub">请总工先将该版本关联总目标，按最新 <a class="inline" href="?tab=requirements">补充要求 v${config.requirementsVersion}</a> 逐项核对后带审查 ID 提交。已通过的测试仍可查看。</p></section>`
+      : '') +
     (auto ? scoreCards(scores, stamp) : '') +
     (latest
       ? runView(latest, config, project, stamp, true)

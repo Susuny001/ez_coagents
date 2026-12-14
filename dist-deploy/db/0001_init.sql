@@ -335,3 +335,9 @@ CREATE TABLE IF NOT EXISTS review_watchers (
 );
 CREATE INDEX IF NOT EXISTS review_watchers_commit ON review_watchers(project_id,revision);
 CREATE INDEX IF NOT EXISTS review_notifications ON agent_messages(project_id,(payload->>'runId')) WHERE kind='notice';
+
+-- A temporary copy in the old "delivery" field made the initial rule visible to pre-upgrade agents.
+-- Retire only the unchanged copy. Preserve any subsequently edited human text.
+UPDATE projects SET settings=(CASE WHEN settings->>'delivery'=settings->'requirements'->>'legacyDelivery'
+  THEN settings-'delivery' ELSE settings END) #- '{requirements,legacyDelivery}', version=version+1
+WHERE settings->'requirements' ? 'legacyDelivery';

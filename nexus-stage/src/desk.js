@@ -1,3 +1,4 @@
+import { checkCard, checkBadge, requirementsPane, wireRequirements } from './requirements.js'
 import { tree, wireTree, actions, evidence } from './task-tree.js'
 import { reviewPane } from './review.js'
 import { mountTimeline } from './timeline.js'
@@ -29,6 +30,7 @@ const pages = {
   tickets: ['list', '需求与工单'],
   timeline: ['clock', '工作时间轴'],
   review: ['review', '待我处理'],
+  requirements: ['done', '补充要求'],
   messages: ['chat', '私信'],
   judge: ['review', '最终交付审查'],
   chat: ['chat', '项目讨论'],
@@ -84,7 +86,8 @@ const router = () =>
   active().find((a) => a.role === 'router')
 const workers = () => active().filter((a) => a.role === 'worker')
 const needs = (t) => !t.ended && t.stage?.stage === 'person'
-const needsHuman = (t) => needs(t) && (t.kind || !t.router || t.latestReport?.state !== 'ready')
+const needsHuman = (t) =>
+  needs(t) && (t.kind || !t.router || (t.latestReport?.state !== 'ready' && t.check?.state !== 'conflict'))
 const pending = () => data.threads.filter((h) => h.key !== 'web:general' && (h.evaluating || h.queued.length))
 const requestButton = `<button class="primary" data-request>${icon('plus')}交给总工</button>`
 let addAI = btn(agentLink, 'bot', '接入 AI')
@@ -96,7 +99,7 @@ function frame() {
     <a class="project" href="/home" title="切换项目"><span class="project-mark">${icon('folder')}</span><strong>${e(project.name)}</strong>${icon('chevron')}</a>
     <button class="ghost" id="menu" aria-controls="navigation" aria-expanded="false" aria-label="展开导航">${icon('menu')}</button>
     <nav id="navigation" aria-label="项目导航">
-      <small>工作台</small>${['overview', 'tickets', 'timeline', 'review', 'judge', 'messages', 'chat'].map(nav).join('')}
+      <small>工作台</small>${['overview', 'tickets', 'requirements', 'timeline', 'review', 'judge', 'messages', 'chat'].map(nav).join('')}
       <small>协作</small>${['team', 'canvas', 'github', 'activity'].map(nav).join('')}
       <a class="nav-item" href="${e(agentLink)}">${icon('bot')}接入 AI</a>
       ${nav('help')}
@@ -233,6 +236,7 @@ function stage(t) {
       ] || '已结束',
       'gray',
     )
+  if (t.check?.state === 'conflict') return pill(t.kind || !t.router ? '人类处理' : '总工处理', 'amber')
   if (needs(t))
     return t.stage.action === 'review'
       ? pill(needsHuman(t) ? '待验收' : '总工复核', 'purple')
@@ -244,7 +248,7 @@ function stage(t) {
 function ticket(t) {
   const a = t.kind ? { member: t.router } : t.assignments.at(-1)
   return `<a class="task" href="${e(ticketLink(t))}">
-    <div>${stage(t)}</div><div class="summary"><b>${t.parentId ? '↳ ' : ''}${e(t.title)}</b>${meter(t)}<small>${e(t.attention?.question || t.latestReport?.summary || t.inputs[0]?.text || t.mandate.scope)}</small></div>
+    <div>${stage(t)}</div><div class="summary"><b>${checkBadge(t)} ${t.parentId ? '↳ ' : ''}${e(t.title)}</b>${meter(t)}<small>${e(t.attention?.question || t.latestReport?.summary || t.inputs[0]?.text || t.mandate.scope)}</small></div>
     <div class="assignee">${avatar(a?.member || '?', true)}${e(a?.member)}</div>${icon('chevron')}</a>`
 }
 function thread(h) {
@@ -421,7 +425,9 @@ function tickets() {
 function detail() {
   const t = data.tickets.find((t) => t.id === params.get('ticket'))
   const from = localPath(params.get('from'), link('tickets'))
-  const back = `<a id="return" class="btn ghost" href="${e(from)}">${icon('back')}返回${from.includes('tab=timeline') ? '工作时间轴' : from.includes('tab=activity') ? '运行记录' : from.includes('tab=review') ? '待我处理' : from.includes('tab=tickets') ? '工单列表' : '项目总览'}</a>`
+  const originTab = new URL(from, location.origin).searchParams.get('tab')
+  const originTitle = originTab === 'tickets' ? '工单列表' : pages[originTab]?.[1] || '项目总览'
+  const back = `<a id="return" class="btn ghost" href="${e(from)}">${icon('back')}返回${e(originTitle)}</a>`
   if (!t) return back + empty('list', '找不到这张工单', '请返回工单列表重新选择。')
   const report = t.latestReport
   return `<div class="stack">
@@ -429,6 +435,7 @@ function detail() {
     <div><div class="row">${stage(t)}<small>${stamp(t.createdAt)} 创建</small></div><h1>${e(t.title)}</h1></div>
     <div class="columns">
       <div class="stack">
+        ${checkCard(t, data.requirements, link('requirements'), stamp)}
         <section class="card"><div class="between"><h2>任务进度</h2><div class="row">${!t.ended ? dispatchButton(t.id) : ''}${actions(t)}</div></div>${meter(t)}
         <div class="row actions">${t.router ? more(contact(t.router), '私聊总工') : ''}${!t.kind ? more(contact(t.assignments.at(-1)?.member), '私聊执行者') : ''}
         ${t.parentId ? more(ticketLink({ id: t.parentId }), '查看上级工单') : ''}${more(link('judge') + '&ticket=' + encodeURIComponent(t.id), t.judge ? '必须通过交付审查' : '提交交付审查')}</div>
@@ -438,13 +445,13 @@ function detail() {
           <p class="prose">${e(report?.summary || t.ended?.reason || (t.kind ? '等待总工更新进展。' : t.assignments.at(-1)?.state === 'pending' ? '等待执行者认领。' : '等待执行者更新进度。'))}</p>
           ${evidence(report?.evidence)}
           <details id="pastReports"><summary>查看汇报历史</summary><div id="reportList"></div></details>
-          ${t.attention && !t.ended ? `<p class="msg amber">${e(t.attention.question)}</p>` : ''}
+          ${t.attention && !t.ended && t.attention.question !== report?.summary ? `<p class="msg amber">${e(t.attention.question)}</p>` : ''}
           ${
             !t.ended
               ? `<form id="answer"><label for="answerText">${report?.state === 'ready' ? '需要修改？说明退回原因' : '回复或补充要求'}</label>
           <textarea id="answerText" required placeholder="内容将直接送达当前负责人"></textarea>
           <div class="row actions"><button class="${report?.state === 'ready' ? '' : 'primary'}">${report?.state === 'ready' ? '退回修改' : t.kind ? '发送给总工' : '发送给执行者'}</button>
-          ${report?.state === 'ready' ? '<button type="button" id="approve" class="primary">验收通过</button>' : ''}</div></form>`
+          ${report?.state === 'ready' && ['none', 'passed'].includes(t.check?.state) ? '<button type="button" id="approve" class="primary">验收通过</button>' : ''}</div></form>`
               : ''
           }
         </section>
@@ -563,6 +570,8 @@ function activity() {
     'agent.session.ended': 'AI 会话结束',
     'trigger.received': '收到新消息',
     'eval.started': '提交给总工评估',
+    'requirements.changed': '项目要求变更',
+    'requirement.checked': '工单自查',
     'ticket.cycle': '定时巡检提醒',
     'ticket.created': '已创建工单',
     'assignment.started': '执行者认领',
@@ -963,6 +972,7 @@ function openDispatch(parentId) {
 }
 
 function wire() {
+  if (tab === 'requirements') wireRequirements({ data, call, refresh })
   for (const b of document.querySelectorAll('[data-period],[data-cycle]'))
     handle(b, async () => {
       const s = data.schedules.find((x) => x.id === (b.dataset.period || b.dataset.cycle))
@@ -1136,6 +1146,7 @@ async function draw() {
   $('count').hidden = !count
   const render = {
     overview,
+    requirements: () => requirementsPane({ data, heading, link, params, ticketLink, stamp }),
     messages: conversations,
     judge,
     activity,

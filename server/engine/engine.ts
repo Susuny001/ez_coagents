@@ -1,3 +1,4 @@
+import { applyCheck, gate, gateError, readRequirements, invalidatePasses, resolveConflict, type CheckInput } from './requirements.js'
 import { follow } from './feedback.js'
 import {
   lockTree,
@@ -586,10 +587,39 @@ export class Engine {
     ).rowCount
   }
 
+  async checkRequirement(pid:string,who:Operator,b:CheckInput) {
+    let check: ReturnType<typeof gate> | undefined
+    const result=await this.mutateTicket(pid,b.ticketId,async(t,tx)=>{
+      const rules=await readRequirements(tx,pid)
+      const problem=applyCheck(t,who,rules,b)
+      if(problem)return problem
+      check=gate(t,rules)
+      const summary=who.name+' · '+b.id+' · '+({pass:'已核对',fix:'自行返工',conflict:'原单冲突'})[b.decision]+' · '+b.note.trim()
+      await tx.query("INSERT INTO events(project_id,kind,payload) VALUES($1,'requirement.checked',$2)",[pid,JSON.stringify({
+        ticketId:t.id,actor:who.name,version:rules.version,requirement:b.id,decision:b.decision,summary
+      })])
+      if(b.decision==='conflict'){
+        await tx.query("INSERT INTO events(project_id,kind,payload) VALUES($1,'report.recorded',$2)",[pid,JSON.stringify({
+          ticketId:t.id,actor:who.name,state:'blocked',summary
+        })])
+        if (!t.mandate.kind) await this.alert(tx,t,summary+'。查 ticket 和 reports，用 return 回复或 edit 修订范围。')
+        else await this.queueReply(tx,pid,t.id,'attention',t.channels[0]?.thread??'',summary)
+      }
+      return null
+    })
+    return {...result,check}
+  }
+
   async reportGoal(pid: string, id: string, who: Operator, submit: boolean, summary: string, evidence?: Evidence) {
     return this.mutateTicket(pid, id, async (t, tx) => {
       if (who.role !== 'router' || t.mandate.router !== who.name || !t.mandate.kind || t.ended)
         return '仅负责总工可汇报未结束的目标'
+      const rules=await readRequirements(tx,pid)
+      if(!submit && gate(t,rules).state==='conflict')return '原工单冲突已上报，请等待人类答复'
+      if (submit) {
+        const block=gateError(t,rules)
+        if(block)return block
+      }
       if (!summary.trim() || summary.length > 8000) return '请用简短的话说明结果'
       if (!evidence) return '总工请用 --method、--test、--evidence、--next 写清证据，未测进度用 --untested 写原因'
       const problem = validateEvidence(evidence, submit) || (await stageBlock(tx, pid, id))
@@ -605,7 +635,9 @@ export class Engine {
           return '请使用 --revision 或 --run 指明关联审查通过的提交'
       }
       const at = nowIso()
-      t.latest_report = { state: submit ? 'ready' : 'progress', summary, evidence, at, author: who.name }
+      if (!submit) invalidatePasses(t)
+      t.latest_report = { state: submit ? 'ready' : 'progress', summary, evidence, at, author: who.name,
+        requirementsVersion:submit && rules.items.length?rules.version:undefined }
       t.updated_at = at
       const complete = submit && t.mandate.kind === 'milestone'
       if (complete) {
@@ -614,7 +646,7 @@ export class Engine {
       }
       await tx.query("INSERT INTO events(project_id,kind,payload) VALUES ($1,'report.recorded',$2)", [
         pid,
-        JSON.stringify({ ticketId: id, actor: who.name, state: t.latest_report.state, summary, evidence }),
+        JSON.stringify({ ticketId: id, actor: who.name, state: t.latest_report.state, summary, evidence, check:submit?t.mandate.requirementCheck:undefined }),
       ])
       if (complete)
         await tx.query("INSERT INTO events(project_id,kind,payload) VALUES ($1,'ticket.ended',$2)", [
@@ -847,6 +879,7 @@ export class Engine {
         } else if (action === 'restore') {
           delete t.mandate.trashed
         } else if (action === 'edit') {
+          if (human || (!t.mandate.kind && who.role === 'router')) resolveConflict(t)
           t.title = b.title!.trim()
           t.mandate.scope = b.scope!.trim()
           t.latest_report = null
@@ -1017,6 +1050,12 @@ export class Engine {
           .rowCount
       if (state === 'progress' && algorithm && !evidence)
         return '请附测试证据，未测试用 --method 具体做法 --untested 原因 --next 下一步'
+      const rules = await readRequirements(tx, projectId)
+      if (state !== 'ready' && gate(t, rules).state === 'conflict') return '原工单冲突已上报，请等待上级答复'
+      if (state === 'ready') {
+        const block = gateError(t, rules)
+        if (block) return block
+      }
       const strict = state === 'ready' && (!!t.mandate.strict || algorithm)
       const problem = validateEvidence(evidence, strict) || (await verifyRun(tx, t, evidence))
       if (problem) return problem
@@ -1043,7 +1082,14 @@ export class Engine {
       if (submitted) await follow(tx,projectId,agentId,submitted,ticketId)
       a.report = { state, summary, at: nowIso() }
       a.question = question
-      t.latest_report = { ...a.report, evidence, author: a.member, ...(question != null ? { question } : {}) }
+      if (state !== 'ready') invalidatePasses(t)
+      t.latest_report = {
+        ...a.report,
+        evidence,
+        author: a.member,
+        requirementsVersion: state === 'ready' && rules.items.length ? rules.version : undefined,
+        ...(question != null ? { question } : {}),
+      }
       t.updated_at = nowIso()
       if (state === 'dropped') {
         a.state = 'ended'; a.endedAt = nowIso()
@@ -1058,6 +1104,7 @@ export class Engine {
           state,
           progress,
           evidence,
+          check: state === 'ready' ? t.mandate.requirementCheck : undefined,
           actor: a.member,
           assignmentId: a.id,
           summary: summary.slice(0, 2000),
@@ -1163,6 +1210,7 @@ export class Engine {
         (t.mandate.router !== router || t.mandate.kind || !t.latest_report || t.latest_report.at !== reportAt)
       )
         return '仅负责总工可以退回当前执行报告，请刷新'
+      resolveConflict(t)
       if (t.mandate.kind) {
         if (t.ended) return '目标已结束'
         t.latest_report = null
@@ -1245,6 +1293,8 @@ export class Engine {
         }
       }
       if (outcome === 'approved') {
+        const block = gateError(t, await readRequirements(tx, projectId), true)
+        if (block) return block
         const reason=await this.deliveryBlock(tx,t)
         if(reason)return reason
         if (t.latest_report?.state !== 'ready' || reportAt !== t.latest_report.at) return '交付内容有变化，请刷新后再验收'
@@ -1307,6 +1357,7 @@ export class Engine {
   /** 线程关闭（PR 合并/关闭）：跟随它的工单随之结束。 */
   async threadClosed(projectId: string, threadKey: string, outcome: string): Promise<void> {
     await this.db.tx(async (tx) => {
+      await lockTree(tx, projectId)
       const th = await this.loadThread(tx, projectId, threadKey)
       if (th == null) return
       const tickets = await this.loadTickets(tx, projectId, th.state.subscriptions)
@@ -1321,6 +1372,7 @@ export class Engine {
           !t.mandate.kind &&
           !t.mandate.strict &&
           !t.mandate.judge &&
+          !(await readRequirements(tx, projectId)).items.length &&
           !(await this.deliveryBlock(tx, t))
         ) {
           t.ended = { at: nowIso(), outcome, reason: '线程关闭' }
@@ -1598,5 +1650,9 @@ export class Engine {
     return this.db.tx(async tx => this.loadTicket(tx, projectId, id))
   }
 
-  stageOf(t: TicketRow) { return ticketStage(t) }
+  stageOf(t: TicketRow, check?: ReturnType<typeof gate>): ReturnType<typeof ticketStage> {
+    if (check?.state === 'conflict') return { stage: 'person', action: 'blocked' }
+    if (check?.state === 'stale' && t.latest_report?.state === 'ready') return { stage: 'working', action: 'ongoing' }
+    return ticketStage(t)
+  }
 }

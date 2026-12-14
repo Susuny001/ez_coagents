@@ -58,6 +58,7 @@ export interface Evidence {
 }
 
 export interface Mandate {
+  requirementCheck?: import('./requirements.js').CheckRecord
   kind?: WorkKind
   step?: number
   target?: number
@@ -113,6 +114,7 @@ export interface TicketRow {
   assignments: AssignmentRecord[]
   delivery: { error: string; at: string } | null
   latest_report: {
+    requirementsVersion?: number
     state: ReportState
     summary: string
     at: string

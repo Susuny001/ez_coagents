@@ -1,3 +1,4 @@
+import { gate, requirements } from './requirements.js'
 import { scheduleList } from './schedules.js'
 /**
  * 状态序列化：把 Neon 中的领域状态渲染成 Nexus 工作台的两个契约
@@ -193,8 +194,10 @@ export class StateView {
       }
     })
 
+    const rules = requirements(settings)
     const saTickets = tickets.map((t) => {
-      const stage = this.engine.stageOf(t)
+      const check = gate(t, rules)
+      const stage = this.engine.stageOf(t, check)
       const last = t.assignments.length > 0 ? t.assignments[t.assignments.length - 1] : undefined
       return {
         id: t.id,
@@ -219,6 +222,7 @@ export class StateView {
         },
         channels: t.channels,
         latestReport: t.latest_report,
+        check,
         ended: t.ended ?? undefined,
         attention: !t.mandate.kind && last?.question != null ? { question: last.question } : undefined,
         follows: t.follows.map((f) => ({ thread: f.thread, closed: f.closed })),
@@ -242,6 +246,7 @@ export class StateView {
       github: hooks[0] ?? null,
       schedules,
       reviewMode: profile[0]?.mode,
+      requirements: rules,
       people: memberRows.filter((m) => m.kind === 'human').map((m) => String(m.display_name)),
       agents: agentRows.map((a) => ({
         id: a.id,

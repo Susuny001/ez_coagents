@@ -1,3 +1,4 @@
+import { gate, requirements } from '../engine/requirements.js'
 import { feedback } from '../engine/feedback.js'
 import { patrol } from '../engine/schedules.js'
 import { deviceHash } from './pairing.js'
@@ -147,8 +148,11 @@ export function registerAgentApi(app: App, deps: AgentApiDeps): void {
       feedback(db,a.projectId,a.agentId),
     ])
     const settings = ((proj[0] as Record<string, unknown>).settings ?? {}) as Record<string, unknown>
+    const rules = requirements(settings)
+    const checked = tickets.map((t) => ({ t, check: gate(t, rules) }))
     ctx.json({
       ok: true,
+      requirements: rules,
       project: {
         repo: hooks[0]?.repo ?? null,
         name: String((proj[0] as Record<string, unknown>).name),
@@ -160,16 +164,19 @@ export function registerAgentApi(app: App, deps: AgentApiDeps): void {
       handoff:
         a.role === 'router'
           ? {
-              ...routerDuty(a.name, tickets, members),
+              ...routerDuty(a.name, tickets, members, rules),
               patrol: await patrol(db,a.projectId,a.name),
-              active: tickets
-                .filter((t) => !t.ended && t.mandate.router === a.name)
-                .map((t) => ({
+              active: checked
+                .filter(({ t }) => !t.ended && t.mandate.router === a.name)
+                .map(({ t, check }) => ({
                   id: t.id,
                   title: t.title,
                   scope: t.mandate.scope,
                   lastInput: t.inputs.at(-1)?.text,
                   action:
+                    check.state === 'conflict' ? (t.mandate.kind ? '等待人类解决目标冲突' : '请澄清冲突并退回执行者') :
+                    check.state === 'fix' ? '修正实现后重新核对' :
+                    check.state === 'stale' ? '按最新要求重新自查' :
                     t.mandate.kind && t.latest_report?.state === 'ready'
                       ? '等待人类验收'
                       : t.mandate.kind
@@ -198,7 +205,7 @@ export function registerAgentApi(app: App, deps: AgentApiDeps): void {
         title: m.profile?.title,
       })),
       settings: { acceptMode: String(settings.acceptMode ?? 'manual'), paused: settings.paused === true },
-      tickets: tickets.map((t) => ({
+      tickets: checked.map(({ t, check }) => ({
         id: t.id,
         title: t.title,
         ended: t.ended,
@@ -212,11 +219,12 @@ export function registerAgentApi(app: App, deps: AgentApiDeps): void {
         judge: t.mandate.judge,
         assignment: t.mandate.kind ? null : t.assignments.at(-1),
         report: t.latest_report,
+        check,
         mine:
           a.role === 'router'
             ? t.mandate.router === a.name
             : !t.mandate.kind && t.assignments.some((x) => x.agentId === a.agentId && x.state !== 'ended'),
-        stage: engine.stageOf(t),
+        stage: engine.stageOf(t, check),
       })),
       discipline: a.role === 'router' ? '先查 reviews、handoff.patrol、reviewQueue 和 needsHelp，核对派工负载，处理完再 watch --wait 60。'
         : a.role === 'worker' ? '只接本人执行单，先 ack 再 ticket。ready 申请复核后继续接收退回和新安排。'
@@ -241,7 +249,7 @@ export function registerAgentApi(app: App, deps: AgentApiDeps): void {
     await effects.processDue()
     const rows = await db.query(
       `SELECT id, kind, payload, created_at FROM agent_messages WHERE agent_id = $1 AND read_at IS NULL
-        ORDER BY CASE WHEN kind IN ('candidate','assignment','dm','input','comment') THEN 0
+        ORDER BY CASE WHEN payload->>'kind'='requirements' THEN -1 WHEN kind IN ('candidate','assignment','dm','input','comment') THEN 0
           WHEN kind='notice' AND (payload ? 'runId' OR payload ? 'cycle') THEN 1 ELSE 2 END,
           CASE WHEN kind='notice' AND (payload ? 'runId' OR payload ? 'cycle') THEN id END DESC, id LIMIT 50`,
       [a.agentId])
@@ -291,7 +299,9 @@ export function registerAgentApi(app: App, deps: AgentApiDeps): void {
     if (a == null) return
     const t = await engine.getTicket(a.projectId, ctx.params.id)
     if (t == null) return ctx.json({ error: '工单不存在' }, 404)
-    ctx.json({ ok: true, ticket: t })
+    const [p] = await db.query<{ settings: Record<string, unknown> }>('SELECT settings FROM projects WHERE id=$1', [a.projectId])
+    const rules = requirements(p.settings)
+    ctx.json({ ok: true, ticket: t, requirements: rules, check: gate(t, rules) })
   })
 
   /** 上报报告。 */
