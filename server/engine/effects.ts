@@ -87,7 +87,7 @@ export class Effects {
             channels: t.channels,
             originText: t.inputs[0]?.text ?? t.title,
             brief:
-              '仅你是执行者，先 ack 再 ticket。ready 要给做法、测试、证据、下一步，由总工或人类验收。评测和交付是不同操作。',
+              '仅你是执行者。先 ack 派工ID 再 ticket 工单ID，用 status 核对 instructions。未完成报 progress 或 blocked，交齐做法、测试、证据与下一步才可 ready。继续值守并处理总工退回。',
             at: nowIso(),
           })
           a.launches++

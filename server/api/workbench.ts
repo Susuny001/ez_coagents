@@ -1,3 +1,4 @@
+import { promptFor, roles } from './instructions.js'
 import {registerCollab} from './collab.js'
 /** /__dsh_a2a/* 工作台控制面（nexus-stage 前端契约的兼容实现）。 */
 import type { Db } from '../db.js'
@@ -65,6 +66,23 @@ export function registerWorkbenchRoutes(app: App, deps: WorkbenchDeps): void {
     const body = await build()
     ctx.json(body)
   }
+
+  // Generate on demand. Never add a copy of every prompt to polling responses.
+  app.get('/__dsh_a2a/instructions', async ctx => {
+    const p = await resolveProject(db, ctx)
+    if (!p) return unauthorized(ctx)
+    if (!p.owner) return ctx.json({ error: '仅项目负责人可预览成员指令' }, 403)
+    const member = ctx.query.get('member')
+    const row = (await db.query<{settings: Record<string,unknown>; mode?: string; name?: string; role?: string; profile?: Record<string,unknown>}>(
+      `SELECT p.settings,r.mode,a.name,a.role,a.profile FROM projects p
+       LEFT JOIN review_profiles r ON r.project_id=p.id
+       LEFT JOIN agents a ON a.project_id=p.id AND a.status='active' AND a.name=$2
+       WHERE p.id=$1`, [p.projectId,member],
+    ))[0]
+    const role = member ? row?.role : ctx.query.get('role')
+    if (!row || !roles.some(r => r === role) || !role) return ctx.json({error:'请选择当前成员或角色'}, 400)
+    ctx.json({ok:true, ...promptFor(role, row.profile ?? {}, row.settings, row.mode, row.name)})
+  })
 
   // Only project events belong on the shared timeline. Private conversations stay out.
   app.get('/__dsh_a2a/timeline', async ctx=>{
@@ -173,13 +191,13 @@ export function registerWorkbenchRoutes(app: App, deps: WorkbenchDeps): void {
         const owner = await db.query('SELECT 1 FROM projects WHERE id=$1 AND owner_id=$2',[p.projectId,p.userId])
         if (!owner.length) return ctx.json({error:'只有负责人可以设置团队'},403)
         const s = b.settings ?? {}
-        if(Object.keys(s).some(k=>!['router','paused','acceptMode','goal','routerPrompt','workerPrompt','delivery'].includes(k))||
+        if(Object.keys(s).some(k=>!['router','paused','acceptMode','goal','routerPrompt','workerPrompt','observerPrompt','delivery'].includes(k))||
            Object.entries(s).some(([k,v])=>k==='paused'?typeof v!=='boolean':typeof v!=='string'||v.length>4000))
            return ctx.json({error:'设置字段无效或内容超过 4000 字'},400)
         if (s.router && !(await db.query("SELECT 1 FROM agents WHERE project_id=$1 AND name=$2 AND role='router' AND status='active'",[p.projectId,s.router])).length)
           return ctx.json({error:'请指定有效的总工'},400)
         await db.tx(async tx => {
-          if (['goal','routerPrompt','workerPrompt','delivery'].some(k=>k in s))await tx.query(`INSERT INTO agent_messages(project_id,agent_id,kind,payload)
+          if (['goal','routerPrompt','workerPrompt','observerPrompt','delivery'].some(k=>k in s))await tx.query(`INSERT INTO agent_messages(project_id,agent_id,kind,payload)
             SELECT project_id,id,'notice',$2 FROM agents WHERE project_id=$1 AND status='active'`,[p.projectId,JSON.stringify({text:'团队目标或指令已更新，请用 status 读取。'})])
           const cur = await tx.query(`SELECT settings FROM projects WHERE id = $1 FOR UPDATE`, [p.projectId])
           const merged = { ...(((cur.rows[0] as Record<string, unknown>).settings ?? {}) as Record<string, unknown>), ...s }

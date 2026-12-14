@@ -40,7 +40,7 @@
 
 ```bash
 npm install
-npm run build            # tsc 编译服务端 + vite 构建 Nexus 工作台
+npm run build            # 编译服务端、核对角色指令与命令、构建 Nexus 工作台
 DATABASE_URL=... npm start
 curl localhost:8000/healthz
 ```
@@ -71,3 +71,8 @@ DATABASE_URL=... npm run migrate
 ## 备份与恢复
 
 所有状态在 Neon：`db/0001_init.sql` 即迁移文件。重启/重部署不丢数据；`pg_dump` 可做全量备份。
+
+
+## 更新协作用法
+
+变更 CLI、角色权限、消息或任务流程时，同步更新 `server/api/instructions.ts` 的相关角色、CLI 帮助和使用文档。执行 `npm run prompts:update` 生成三种角色的通用说明，再执行 `npm run build`。构建会比较 CLI 用法、角色可用命令和已提交的提示词快照。上线后，已有连接记录的成员会收到新版本提醒。旧客户端可用 `status` 读取当前指令，再下载新版 CLI。详见[维护说明](../AGENTS.md)。

@@ -255,6 +255,7 @@ export class StateView {
         goal: settings.goal,
         routerPrompt: settings.routerPrompt,
         workerPrompt: settings.workerPrompt,
+        observerPrompt: settings.observerPrompt,
         delivery: settings.delivery,
         members: memberRows.filter((m) => String(m.role) !== 'human').map((m) => String(m.display_name)),
         acceptMode: String(settings.acceptMode ?? 'manual'),

@@ -7,7 +7,9 @@
     "node": ">=20 <21"
   },
   "scripts": {
-    "build": "npm run build:server && npm run build:nexus",
+    "build": "npm run build:server && node scripts/check-instructions.mjs && npm run build:nexus",
+    "prompts:update": "npm run build:server && node scripts/check-instructions.mjs --write",
+    "prompts:check": "npm run build:server && node scripts/check-instructions.mjs",
     "build:server": "tsc -p tsconfig.json",
     "build:nexus": "vite build",
     "start": "node dist/index.js",

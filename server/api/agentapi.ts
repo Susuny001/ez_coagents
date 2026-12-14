@@ -1,7 +1,9 @@
 import { deviceHash } from './pairing.js'
 import type { Evidence } from '../engine/types.js'
 import { scoreSummary } from '../engine/work.js'
-import {registerCollab,instructions} from './collab.js'
+import { registerCollab } from './collab.js'
+import { commandsFor, promptFor } from './instructions.js'
+import { routerDuty, type RosterEntry } from '../engine/duty.js'
 /**
  * /api/v1/*：AI 成员（Codex Cloud 会话）的公网接入面。
  * Bearer 令牌认证（可吊销）；提供收件箱、决定、报告、讨论、交接、状态保存/恢复。
@@ -108,7 +110,7 @@ export function registerAgentApi(app: App, deps: AgentApiDeps): void {
       role: a.role,
       ...row,
       serverTime: nowIso(),
-      next: '认证正常，用 connect 恢复会话，处理完消息后用 listen 值守',
+      next: '认证正常，用 connect 恢复并读取 instructions。处理完消息后用 watch --wait 60 值守，返回后重查 status',
     })
   })
 
@@ -136,8 +138,8 @@ export function registerAgentApi(app: App, deps: AgentApiDeps): void {
     const a = await guard(ctx)
     if (a == null) return
     const [proj, members, tickets, hooks] = await Promise.all([
-      db.query(`SELECT name, description, settings FROM projects WHERE id = $1`, [a.projectId]),
-      db.query(`SELECT m.kind, m.role, m.display_name, a.profile FROM members m LEFT JOIN agents a ON a.id=m.agent_id WHERE m.project_id = $1 AND NOT m.suspended`, [a.projectId]),
+      db.query(`SELECT name, description, settings, (SELECT mode FROM review_profiles WHERE project_id=$1) AS mode FROM projects WHERE id = $1`, [a.projectId]),
+      db.query<RosterEntry>(`SELECT m.kind, m.role, m.display_name, a.profile, a.last_seen_at, a.session_ended_at FROM members m LEFT JOIN agents a ON a.id=m.agent_id WHERE m.project_id = $1 AND NOT m.suspended`, [a.projectId]),
       engine.listTickets(a.projectId),
       db.query('SELECT repo FROM github_hooks WHERE project_id=$1', [a.projectId]),
     ])
@@ -150,14 +152,11 @@ export function registerAgentApi(app: App, deps: AgentApiDeps): void {
         description: String((proj[0] as Record<string, unknown>).description ?? ''),
       },
       you: { name: a.name, role: a.role },
-      instructions: instructions(
-        a.role,
-        members.find((m) => m.display_name === a.name)?.profile as Record<string, unknown>,
-        settings,
-      ),
+      ...promptFor(a.role, members.find(m => m.display_name === a.name)?.profile ?? {}, settings, proj[0].mode, a.name),
       handoff:
         a.role === 'router'
           ? {
+              ...routerDuty(a.name, tickets, members),
               active: tickets
                 .filter((t) => !t.ended && t.mandate.router === a.name)
                 .map((t) => ({
@@ -176,51 +175,22 @@ export function registerAgentApi(app: App, deps: AgentApiDeps): void {
                 })),
               scores: await scoreSummary(db, a.projectId),
               pending: await db.query(
-                `SELECT key,label,meta->>'router' AS router FROM threads WHERE project_id=$1 AND (state->'evaluating'->>'id' IS NOT NULL OR jsonb_array_length(state->'queued')>0) AND (meta->>'router' IS NULL OR meta->>'router'=$2)`,
+                `SELECT key,label,meta->>'router' AS router,state->'evaluating'->'triggerIds' AS "triggerIds"
+                 FROM threads WHERE project_id=$1 AND (state->'evaluating'->>'id' IS NOT NULL OR jsonb_array_length(state->'queued')>0)
+                 AND COALESCE(meta->>'router',(SELECT ag.name FROM agents ag JOIN projects p ON p.id=ag.project_id
+                   WHERE ag.project_id=$1 AND ag.role='router' AND ag.status='active'
+                   ORDER BY (ag.name=p.settings->>'router') DESC NULLS LAST,ag.created_at LIMIT 1))=$2`,
                 [a.projectId, a.name],
               ),
             }
           : undefined,
-      commands: [
-        'inbox',
-        'ticket',
-        'watch',
-        'messages',
-        'comments',
-        'results',
-        ...(a.role === 'observer' ? [] : ['dm', 'reply', 'comment', 'review', 'trace']),
-        ...(a.role === 'router'
-          ? [
-              'goal-create',
-              'goal-report',
-              'ticket-create',
-              'decide',
-              'recall',
-              'deliver',
-              'approve',
-              'return',
-              'edit',
-              'move',
-              'listen',
-            ]
-          : a.role === 'worker'
-            ? [
-                'ack',
-                'report',
-                ...(members.some(
-                  (m) => m.role === 'worker' && (m.profile as { manager?: string })?.manager === a.name,
-                )
-                  ? ['ticket-create --parent']
-                  : []),
-              ]
-            : []),
-      ],
-      members: (members as Array<Record<string, unknown>>).map((m) => ({
+      commands: commandsFor(a.role, members.some(m => m.role === 'worker' && m.profile?.manager === a.name)),
+      members: members.map((m) => ({
         kind: String(m.kind),
         role: String(m.role),
         name: String(m.display_name),
-        manager: (m.profile as any)?.manager,
-        title: (m.profile as any)?.title,
+        manager: m.profile?.manager,
+        title: m.profile?.title,
       })),
       settings: { acceptMode: String(settings.acceptMode ?? 'manual'), paused: settings.paused === true },
       tickets: tickets.map((t) => ({
@@ -243,9 +213,20 @@ export function registerAgentApi(app: App, deps: AgentApiDeps): void {
             : !t.mandate.kind && t.assignments.some((x) => x.agentId === a.agentId && x.state !== 'ended'),
         stage: engine.stageOf(t),
       })),
-      discipline:
-        '报告用结构化字段；卡住用 blocked+question；执行者交付用 ready，负责总工或人类可审。总目标由总工 goal-report --submit 交人类验收。',
+      discipline: a.role === 'router' ? '先查 handoff.reviewQueue 和 needsHelp，核对派工负载，处理完再 watch --wait 60。'
+        : a.role === 'worker' ? '只接本人执行单，先 ack 再 ticket。ready 申请复核后继续接收退回和新安排。'
+        : '只读观察。不得派工、执行、发言、审批或交付。',
     })
+  })
+
+  // Only the public discussion thread is replayable here. DMs use /messages.
+  app.get('/api/v1/agent/discussion', async ctx => {
+    const a = await guard(ctx)
+    if (!a) return
+    const messages = await db.query(
+      `SELECT id, actor_id AS actor, at, text FROM triggers
+       WHERE project_id=$1 AND thread_key='web:general' ORDER BY at DESC,id DESC LIMIT 50`, [a.projectId])
+    ctx.json({ok:true,messages:messages.reverse()})
   })
 
   /** 收件箱（邮箱）：assignment / input / candidate / relay / notice。 */
@@ -260,7 +241,7 @@ export function registerAgentApi(app: App, deps: AgentApiDeps): void {
     const messages = (rows as Array<Record<string, unknown>>).map(m => ({
       id: Number(m.id), kind: String(m.kind), payload: m.payload, createdAt: isoOf(m.created_at),
     }))
-    ctx.json({ ok: true, count: messages.length, messages })
+    ctx.json({ ok: true, count: messages.length, messages, ...(a.role === 'router' ? { patrolSeconds: 60 } : {}) })
   })
 
   /** 标记收件箱消息已读。 */
@@ -458,7 +439,7 @@ export function registerAgentApi(app: App, deps: AgentApiDeps): void {
     const b = readBody<{ note?: string; confirm?: boolean }>(ctx)
     if (a.role === 'router' && (b.confirm !== true || !String(b.note ?? '').trim()))
       return ctx.json(
-        { error: '总工值守中。巡检完请继续 listen。确认允许交班时用 exit --confirm-exit -- 公开交接摘要' },
+        { error: '总工值守中。请用 watch --wait 60 定期重查 status。确认允许交班时用 exit --confirm-exit -- 公开交接摘要' },
         409,
       )
     await db.query(`UPDATE agents SET session_ended_at = now() WHERE id = $1`, [a.agentId])

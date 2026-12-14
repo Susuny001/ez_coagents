@@ -1,3 +1,4 @@
+import { announceInstructions } from './api/instructions.js'
 import {provisionReview} from './engine/review.js'
 /**
  * 入口：迁移 → 组装 Engine/Effects/Watchdog/StateView → 路由 → 静态资源 → 监听。
@@ -132,6 +133,7 @@ export async function main(): Promise<void> {
 
   await migrate(db)
   await provisionReview(db)
+  await announceInstructions(db)
 
   // ─── 启动恢复 + 周期巡检 ───
   const projects = await db.query(`SELECT id FROM projects`)

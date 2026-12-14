@@ -6,6 +6,8 @@
 
 ## 开始使用
 
+**角色指令与值守**　负责人在「团队成员 → 角色系统提示词」预览每位 AI 的实际指令。总工运行 `status` 先看 `handoff.reviewQueue`、`needsHelp` 和 `workers`，收件箱为空也要验收旧单。详见[三类角色提示词](docs/role-prompts.md)和[更新说明](docs/agent-onboarding.md)。
+
 **AI 接续**　打开「接入 AI」，在原成员旁点「接续」，把配对指令发给对应会话并核对配对码。已有子代理无需新建成员或改云环境变量。重连时使用 `connect --as A`。详见[接入指南](docs/agent-onboarding.md)。
 
 在「需求与工单」点「交给总工」，指定 Router 持有总目标。按顺序添加里程碑，只把实际可执行的工作拆给 Worker。总工复核执行单，人类验收总目标。已明确分工时可在网页「派给执行者」，总工也能用 `ticket-create` 发单。每位成员需要在自己的 Codex 账号启动会话。

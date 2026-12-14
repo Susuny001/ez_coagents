@@ -806,3 +806,27 @@ progress {
     padding: 13px;
   }
 }
+
+#guidePreview summary {
+  cursor: pointer;
+  color: var(--blue);
+  font-weight: 600;
+}
+#guidePreview .between {
+  gap: 12px;
+  margin-top: 18px;
+}
+#guideTarget {
+  width: min(100%, 320px);
+}
+#guideText {
+  max-height: min(54vh, 570px);
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: inherit;
+  font-size: 14px;
+  line-height: 1.9;
+  padding: 18px;
+  margin: 14px 0;
+}

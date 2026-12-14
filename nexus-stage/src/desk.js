@@ -269,7 +269,7 @@ function overview() {
       .filter((a) => !online(a) && list.some((t) => t.kind === 'goal' && !t.ended && t.router === a.name))
       .map(
         (a) =>
-          `<p class="msg amber">总工 ${e(a.name)} ${a.sessionEndedAt ? '会话已结束' : '最近无连接'}，总目标仍保留。请在原环境执行 connect 和 listen，或由负责人在 ${more(link('tickets'), '工单操作')} 交接总工。</p>`,
+          `<p class="msg amber">总工 ${e(a.name)} ${a.sessionEndedAt ? '会话已结束' : '最近无连接'}，总目标仍保留。请在原环境执行 connect，核对 handoff 后用 watch --wait 60 继续巡检，或由负责人在 ${more(link('tickets'), '工单操作')} 交接总工。</p>`,
       )
       .join('') +
     `
@@ -448,7 +448,8 @@ function team() {
           <pre>node /tmp/codex-agent.mjs profiles
 node /tmp/codex-agent.mjs doctor --as Dot
 node /tmp/codex-agent.mjs connect --as Dot
-node /tmp/codex-agent.mjs listen --as Dot</pre></details>
+node /tmp/codex-agent.mjs status --as Dot
+node /tmp/codex-agent.mjs watch --wait 60 --as Dot</pre><p>处理完消息或等到超时后，重新查 status。先验收积压单，再处理阻塞和空闲成员。</p></details>
         </section>
         <section class="card panel team"><h2>项目成员</h2>${data.people.map((name) => person({ name })).join('')}</section>
       </div>
@@ -736,7 +737,26 @@ function organisation() {
 }
 function settingsPanel() {
   if (!project.owner) return ''
-  return `<section class="card" id="roles"><h2>岗位与上下级</h2>
+  return `<section class="card" id="roleGuide">
+ <div class="between"><h2>角色系统提示词</h2><small>与 connect 和 status 返回的内容一致</small></div>
+ <p class="sub">查看三种角色的工作流程。选择具体成员，还可以看到已保存的岗位、项目要求和个人指令。</p>
+ <details id="guidePreview"><summary>查看和复制完整提示词</summary>
+   <div class="between">
+     <select id="guideTarget" aria-label="预览角色或成员">
+       <optgroup label="项目角色">
+         <option value="role=router">总工 · Router</option>
+         <option value="role=worker">执行者 · Worker</option>
+         <option value="role=observer">观察员 · Observer</option>
+       </optgroup>
+       <optgroup label="已接入成员">${active().map(a => `<option value="member=${encodeURIComponent(a.name)}">${e(a.name)} · ${roles[a.role]}</option>`).join('')}</optgroup>
+     </select>
+     <div class="row"><small id="guideVersion"></small><button id="copyGuide" class="primary" disabled>复制全文</button></div>
+   </div>
+   <pre id="guideText" tabindex="0" aria-live="polite"></pre>
+   <small>修改下方团队或个人指令并保存后，再次打开这里核对。已连接成员会收到通知，需要运行 status 重读。</small>
+ </details>
+ </section>
+ <section class="card" id="roles"><h2>岗位与上下级</h2>
  <p class="sub">岗位描述职责。将执行者的直属上级设为另一位执行者，即授权后者拆分子任务给他。</p>
  ${
    active()
@@ -763,6 +783,7 @@ function settingsPanel() {
    goal: '项目目标与原始要求',
    routerPrompt: '总工指令',
    workerPrompt: '执行者指令',
+   observerPrompt: '观察员指令',
    delivery: '验收标准',
  })
    .map(([k, v]) => `<label>${v}<textarea maxlength="4000" name="${k}">${e(data.settings[k])}</textarea></label>`)
@@ -812,6 +833,29 @@ function wireCollab() {
       message('已保存并发送岗位通知', true)
       await refresh(true)
     })
+  if ($('guidePreview')) {
+    const panel = $('guidePreview'), select = $('guideTarget'), text = $('guideText'), copy = $('copyGuide')
+    let request = 0
+    const preview = async () => {
+      const current = ++request
+      copy.disabled = true
+      $('guideVersion').textContent = ''
+      text.textContent = '正在读取指令…'
+      try {
+        const view = await call('instructions?' + select.value)
+        if (request !== current || !panel.isConnected) return
+        text.textContent = view.instructions
+        text.scrollTop = 0
+        $('guideVersion').textContent = '版本 ' + view.instructionsVersion
+        copy.disabled = false
+      } catch (err) {
+        if (current === request) text.textContent = err.message
+      }
+    }
+    panel.ontoggle = () => { if (panel.open) preview() }
+    select.onchange = preview
+    copyButton(copy, text)
+  }
   if ($('rules'))
     handle($('rules'), async (ev) => {
       await control('settings', { settings: Object.fromEntries(new FormData(ev.target)) })

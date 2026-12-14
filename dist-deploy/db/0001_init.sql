@@ -297,3 +297,6 @@ CREATE TABLE IF NOT EXISTS agent_pairings (
 CREATE INDEX IF NOT EXISTS agent_pairings_target ON agent_pairings(target_id, expires_at);
 CREATE INDEX IF NOT EXISTS agent_pairings_expiry ON agent_pairings(expires_at);
 CREATE UNIQUE INDEX IF NOT EXISTS agent_device_identity ON agents(token_hash) WHERE token_hash LIKE 'device:%';
+
+-- Update existing connected agents once per built-in instruction release.
+ALTER TABLE agents ADD COLUMN IF NOT EXISTS instructions_release text;

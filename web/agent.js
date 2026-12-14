@@ -79,12 +79,17 @@ function instructions() {
     $('resume').textContent = ''
     return
   }
+  const duty = {
+    router: '立即查 handoff.reviewQueue 和 needsHelp，验收、解阻、补派后继续巡检。',
+    worker: '只接本人执行单，核对派工后 ack，完成自检再报 ready，等待期间继续看消息。',
+    observer: '仅核对事实，向当前请求者汇报。禁止站内发言、派工或审批。',
+  }
   const origin = location.origin
   const run = 'node /tmp/codex-agent.mjs'
   $('prompt').textContent =
     `请接续「${a.name}」的${roles[a.role]}身份。请直接在当前会话执行以下公开配对命令，无需配置环境变量。
 curl -fsS ${origin}/cli/codex-agent.mjs -o /tmp/codex-agent.mjs && ${run} pair --site ${origin} --agent ${a.id} --as ${name} --wait 120
-将 8 位配对码告诉我，等待网页确认。超时后用 ${run} connect --as ${name}。核对身份、断点和收件箱后继续工作。后续命令都在正文分隔符前加 --as ${name}。`
+将 8 位配对码告诉我，等待网页确认。超时后用 ${run} connect --as ${name}。先完整阅读 instructions 并按本人角色执行。核对身份、断点、存量工单与收件箱。${duty[a.role]}所有命令均在 -- 正文前加 --as ${name}。`
   $('resume').textContent =
     `curl -fsS ${origin}/cli/codex-agent.mjs -o /tmp/codex-agent.mjs && ${run} connect --as ${name}`
 }

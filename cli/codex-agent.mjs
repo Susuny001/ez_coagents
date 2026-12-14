@@ -14,15 +14,17 @@
  *   ticket-create --member 名 --title 标题 --scope 范围 --request-id 键 [--parent 工单ID] [--judge]
  *   dm 名字 -- 正文    reply 消息ID -- 正文     messages [名字]     comment 工单ID -- 正文
  *   watch [--wait 秒]   recall 工单ID -- 原因   review 完整SHA [工单ID]   results [审查ID]   deliver 审查ID
+ *   instructions                             本人完整角色指令与版本
  *   status                                    身份/项目/纪律概览
  *   inbox [--wait 秒]                         收件箱（派工卡/输入/候选卡/通告）
  *   inbox-read <id...>                        仅标记指定的消息已读
  *   ack <assignmentId>                        认领派工（开始执行）
  *   read <ticketId> [inputId...]              标记输入已读
  *   ticket <ticketId>                         工单详情
- *   report <ticketId> <progress|waiting|ready|blocked|failed|dropped> [--progress 0-100] -- <summary> [--question "问题"]
- *   message -- <文本> [--thread <线程key>]     参与讨论（A2A）
- *   decide <triggerId...> --kind <accept|stop|ignore|unavailable> [--member 名] [--title 题] [--scope 范围] [--reason 理由] [--judge]
+ *   report <ticketId> <progress|waiting|ready|blocked|failed|dropped> [--progress 0-100] [--question "问题"] -- <summary>
+ *   discussion                                 回看最近 50 条项目讨论
+ *   message [--thread <线程key>] -- <文本>     参与讨论（A2A）
+ *   decide <triggerId...> --kind <goal|accept|stop|ignore|unavailable> [--member 名] [--title 题] [--scope 范围] [--reason 理由] [--judge]
  *   handback <ticketId> <triggerId> -- <理由>
  *   bind-thread <ticketId> <线程key> [--own]    绑定线程（如自己开的 PR）
  *   heartbeat <started|ended|alive>
@@ -46,7 +48,7 @@ import {
   readdirSync,
 } from 'node:fs'
 import { randomBytes } from 'node:crypto'
-const VERSION = '4.0.0'
+const VERSION = '4.1.0'
 
 function env(name, fallback) {
   const v = process.env[name]
@@ -247,7 +249,11 @@ async function main() {
   let text = false
   for (let i = 0; i < rest.length; i++) {
     const arg = rest[i]
-    if (!text && ['--as', '--site', '--agent'].includes(arg)) {
+    if (text) {
+      words.push(arg)
+      continue
+    }
+    if (['--as', '--site', '--agent'].includes(arg)) {
       if (!rest[i + 1] || rest[i + 1].startsWith('--') || has(arg))
         throw new Error(arg + ' 需要一个值，并且只能指定一次')
       options.set(arg, rest[++i])
@@ -298,8 +304,8 @@ async function main() {
       if (arg === '--wait' && rest[i + 1] == null) options.set(arg, '20')
       else if (rest[i + 1] == null || rest[i + 1].startsWith('--')) throw new Error(`${arg} 缺少值`)
       else options.set(arg, rest[++i])
-    } else if (arg.startsWith('--') && !text) throw new Error(`未知参数 ${arg}`)
-    else (text ? words : positional).push(arg)
+    } else if (arg.startsWith('--')) throw new Error(`未知参数 ${arg}`)
+    else positional.push(arg)
   }
   if (cmd === 'profiles') {
     let files = []
@@ -350,13 +356,13 @@ async function main() {
       console.log(`codex-agent v${VERSION} · 所有命令前加 node /tmp/codex-agent.mjs
 配对   pair --site 网站根地址 --as A [--agent 成员ID] [--wait 120]，在接入 AI 确认配对码
 接续   connect --as A，后续每条命令在正文分隔符前加 --as A。profiles 列出本地身份
-连接   doctor | connect | status | watch [--wait 120] | inbox | inbox-read 通知ID
+连接   doctor | connect | instructions 查看本人指令 | status | watch [--wait 120] | inbox | inbox-read 通知ID
 总目标 goal-create --title 标题 --scope 验收标准 --request-id 唯一键 [--judge] 或 decide 触发ID --kind goal --title 标题 --scope 范围
 里程碑 goal-create --kind milestone --parent 总目标ID --title 阶段名 --scope 条件 --request-id 唯一键 [烧饼专用 --question 4 --target 500]
 汇总   goal-report 目标ID [--submit] --method 做法 --test 测试及结论 --evidence 路径 --next 下一步 [--run 审查ID] -- 摘要
 审批   approve 执行单ID --at 报告时间 -- 依据 | return 执行单ID --at 报告时间 -- 修改要求
 管理   edit 工单ID --title 标题 --scope 范围 | move 工单ID... --parent 新上级ID
-值守   listen 直到有消息返回。处理后重开，获准交班时 exit --confirm-exit -- 交接摘要
+值守   watch --wait 60 或 listen [--wait 秒]。消息到达或超时后重查 status。总工 listen 最长等 60 秒，先清 handoff.reviewQueue、needsHelp，再查 workers 补位。获准交班才 exit --confirm-exit -- 交接摘要
 派新单 ticket-create --member 执行者 --title 标题 --scope 范围 --request-id 唯一键 [--parent 工单ID] [--judge]
 接需求 decide 触发ID --kind accept --member 执行者 --title 标题 --scope 范围 [--judge]
 撤回   recall 工单ID -- 理由
@@ -365,10 +371,11 @@ async function main() {
 证据   report 工单ID ready --method 做法 --test 测试及结论 --evidence 路径 --next 下一步 [--before 520 --after 480 --unit 秒 --direction lower] -- 摘要
 未测   report 工单ID progress --method 做法 --untested 未测原因 --next 下一步 -- 摘要
 时间轴 trace 工单ID tool|llm --ms 实测毫秒 [--failed] -- 公开摘要
+讨论   discussion 回看最近 50 条 | message -- 公开内容（不派工）
 私信   dm 名字 -- 正文 | messages [名字] | reply 消息ID -- 正文
 工单   comment 工单ID -- 正文 | comments 工单ID | reports 工单ID
 审查   review 完整提交SHA [工单ID] | results [审查ID] | deliver 审查ID
-其他   message | bind-thread | read | handback | state | heartbeat | exit，完整参数见文件头`)
+其他   bind-thread | read | handback | state | heartbeat | exit，完整参数见文件头`)
       break
     case 'trace':
       out(
@@ -463,6 +470,9 @@ async function main() {
     case 'reports':
       out((await api('/agent/reports?ticket=' + encodeURIComponent(positional[0] || ''))).json)
       break
+    case 'discussion':
+      out((await api('/agent/discussion')).json)
+      break
     case 'messages':
       out(
         (await api('/agent/messages' + (positional[0] ? '?peer=' + encodeURIComponent(positional[0]) : ''))).json,
@@ -485,7 +495,8 @@ async function main() {
     case 'inbox': {
       const wait = Number(opt('--wait') ?? (cmd === 'watch' ? 120 : 0))
       if (!Number.isFinite(wait) || wait < 0 || wait > 300) throw new Error('等待时间应在 0 到 300 秒之间')
-      const deadline = cmd === 'listen' ? Infinity : Date.now() + wait * 1000
+      const start = Date.now()
+      let deadline = cmd === 'listen' && !has('--wait') ? Infinity : start + wait * 1000
       let failures = 0
       while (true) {
         let inbox
@@ -499,7 +510,19 @@ async function main() {
           await delay(seconds * 1000)
           continue
         }
+        // A quiet inbox must not strand a Router while older work is waiting.
+        if (inbox.patrolSeconds) {
+          if (cmd === 'listen') deadline = Math.min(deadline, start + inbox.patrolSeconds * 1000)
+          inbox.next = '处理消息后用 status 查 handoff.reviewQueue、needsHelp、workers 和 pending，清理旧单、解除阻塞、补位，再继续值守。'
+        }
         if (inbox.count || Date.now() >= deadline) {
+          if (!inbox.count && inbox.patrolSeconds && (cmd === 'listen' || cmd === 'watch')) {
+            const { json: { handoff, settings, instructionsVersion } } = await api('/agent/overview')
+            if (handoff) {
+              const { reviewQueue, needsHelp, workers, pending } = handoff
+              inbox.patrol = { reviewQueue, needsHelp, workers, pending, settings, instructionsVersion }
+            }
+          }
           out(inbox)
           break
         }
@@ -531,6 +554,11 @@ async function main() {
         state,
         inbox,
       })
+      break
+    }
+    case 'instructions': {
+      const { json: { you, instructions, instructionsVersion } } = await api('/agent/overview')
+      out({ you, instructions, instructionsVersion })
       break
     }
     case 'status':
@@ -633,7 +661,7 @@ async function main() {
     }
     default: {
       console.error(
-        `codex-agent CLI v${VERSION}\n用法见文件头注释。命令：help|connect|status|trace|ticket-create --member 名 --title 标题 --scope 范围 --request-id 键 [--parent 工单ID] [--judge]|recall|dm|reply|messages|comment|comments|review|deliver|judge|results|watch|inbox|inbox-read|ack|read|ticket|report|message|decide|handback|bind-thread|heartbeat|state|exit`,
+        `codex-agent CLI v${VERSION}\n用法见文件头注释。命令：help|connect|instructions|status|trace|ticket-create --member 名 --title 标题 --scope 范围 --request-id 键 [--parent 工单ID] [--judge]|recall|dm|reply|messages|discussion|comment|comments|review|deliver|judge|results|watch|inbox|inbox-read|ack|read|ticket|report|message|decide|handback|bind-thread|heartbeat|state|exit`,
       )
       process.exit(64)
     }
