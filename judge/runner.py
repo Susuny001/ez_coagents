@@ -12,6 +12,7 @@ import sys
 import time
 import types
 import urllib.request
+import urllib.parse
 import uuid
 
 BASELINE = '62025998c162bedd016e41f0d2f3f4e1abf65304'
@@ -88,7 +89,9 @@ def play(reference, question, seed, sources):
                '--memory=1g', '--cpus=1', '--tmpfs=/tmp:rw,noexec,nosuid,size=64m',
                'cowork-strategy:1', GUEST]
     # Neither Docker nor the candidate sees the judge credential.
-    env = {k: v for k, v in os.environ.items() if k not in ('JUDGE_TOKEN', 'DATABASE_URL','SUPERNET_TOKEN')}
+    env = {k: v for k, v in os.environ.items() if k not in ('JUDGE_TOKEN', 'DATABASE_URL', 'SUPERNET_TOKEN',
+                                                                     'ACTIONS_ID_TOKEN_REQUEST_TOKEN',
+                                                                     'ACTIONS_ID_TOKEN_REQUEST_URL')}
     proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env,
                             stderr=subprocess.DEVNULL, text=True)
     signal.signal(signal.SIGALRM, timeout)
@@ -126,12 +129,26 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def credential(base):
+    if os.getenv('JUDGE_TOKEN'):
+        return os.environ['JUDGE_TOKEN']
+    if base != 'https://cowork.traesite.cn' or os.getenv('GITHUB_ACTIONS') != 'true':
+        raise ValueError('Missing judge identity')
+    # Request a fresh short-lived token for each exchange, including long checks.
+    url = os.environ['ACTIONS_ID_TOKEN_REQUEST_URL']
+    url += ('&' if '?' in url else '?') + urllib.parse.urlencode({'audience': base + '/api/v1/judge'})
+    request = urllib.request.Request(url, headers={
+        'Authorization': 'Bearer ' + os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})
+    with urllib.request.build_opener(NoRedirect).open(request, timeout=15) as res:
+        return json.load(res)['value']
+
+
 def api(op, body):
     base = os.getenv('JUDGE_URL', 'https://cowork.traesite.cn').rstrip('/')
     if not (base.startswith('https://') or re.fullmatch(r'http://127\.0\.0\.1:\d+', base)):
         raise ValueError('HTTPS required')
     request = urllib.request.Request(base + '/api/v1/judge/' + op, json.dumps(body).encode(),
-                                     {'Authorization': 'Bearer ' + os.environ['JUDGE_TOKEN'],
+                                     {'Authorization': 'Bearer ' + credential(base),
                                       'Content-Type': 'application/json'})
     with urllib.request.build_opener(NoRedirect).open(request, timeout=30) as res:
         return json.load(res)
@@ -139,33 +156,56 @@ def api(op, body):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('repository', type=Path)
+    parser.add_argument('repository', type=Path, nargs='?')
+    parser.add_argument('--probe', action='store_true', help='Check for due work without claiming a task')
+    parser.add_argument('--drain', action='store_true', help='Exit on empty queue or after a bounded batch')
     parser.add_argument('--once', action='store_true')
     parser.add_argument('--fetch', action='store_true', help='Fetch the trusted repository origin on each job')
     args = parser.parse_args()
+    if args.probe:
+        pending = api('probe', {})['pending']
+        if os.getenv('GITHUB_OUTPUT'):
+            with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+                print('pending=' + str(pending).lower(), file=output)
+        print('Checks waiting' if pending else 'No checks waiting')
+        return 0
+    if not args.repository:
+        parser.error('repository required')
     ref = simulator(args.repository)
-    while True:
+    deadline = time.monotonic() + 75 * 60
+    errors = 0
+    while not args.drain or time.monotonic() < deadline:
         job = api('claim', {})['job']
         if job:
             receipt = dict(id=job['id'], claim=job['claim'])
             try:
                 if args.fetch:
-                    git(args.repository, 'fetch', 'origin')
+                    if not re.fullmatch('[0-9a-f]{40}', job['revision']):
+                        raise ValueError('Invalid revision')
+                    if subprocess.run(['git', '-C', str(args.repository), 'cat-file', '-e', job['revision']],
+                                      capture_output=True, timeout=15).returncode:
+                        git(args.repository, 'fetch', 'origin', job['revision'])
                 sources = candidate(args.repository, job['revision'])
                 results = []
                 for index, seed in enumerate(job['seeds'], 1):
                     row = play(ref, job['question'], seed, sources)
                     results.append(row)
-                    print(index, row['eaten'], '/', row['total'], row['seconds'] / row['total'], flush=True)
+                    if not os.getenv('GITHUB_ACTIONS'):
+                        print(index, row['eaten'], '/', row['total'], row['seconds'] / row['total'], flush=True)
                 print(api('finish', dict(**receipt, results=results))['status'], flush=True)
             except Exception as error:
                 print('Judge error:', type(error).__name__, file=sys.stderr)
                 api('failed', receipt)
-                if args.once:
+                errors += 1
+                if args.once or (args.drain and errors >= 3):
                     return 1
+        elif args.drain:
+            break
         if args.once:
             return 0
-        time.sleep(5)
+        if not args.drain:
+            time.sleep(5)
+    return int(errors > 0)
 
 
 if __name__ == '__main__':

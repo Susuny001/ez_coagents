@@ -1,0 +1,32 @@
+name: Final delivery checks
+on:
+  schedule:
+    - cron: '17,47 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+concurrency:
+  group: flatbread-judge
+  cancel-in-progress: false
+
+jobs:
+  judge:
+    if: github.repository == 'Susuny001/ez_coagents' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 145
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          sparse-checkout: judge
+      - name: Check for work
+        id: queue
+        run: python3 -I judge/runner.py --probe
+      - name: Run isolated checks
+        if: steps.queue.outputs.pending == 'true'
+        run: |
+          docker build -t cowork-strategy:1 - < judge/Dockerfile
+          git clone --no-checkout https://github.com/Susuny001/Unknown_Project.git "$RUNNER_TEMP/submissions"
+          python3 -I judge/runner.py "$RUNNER_TEMP/submissions" --fetch --drain
