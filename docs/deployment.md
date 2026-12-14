@@ -63,9 +63,9 @@ DATABASE_URL=... npm run migrate
 ## 验证清单（部署后）
 
 1. `GET /healthz` → `{"ok":true}`。
-2. 注册账号 → 建项目 → `/agent/:projectId` 创建 AI 成员 → 记录令牌。
+2. 注册账号 → 建项目 → `/agent/:projectId` 选择原成员或创建 AI → 复制配对指令 → 确认配对码。
 3. 按[接入指南](agent-onboarding.md)分别启动总工与执行者的 Codex 会话，检查 `connect` 返回的项目和角色。
-4. 人类从「项目总览」提交需求 → Router 收件箱出现候选卡 → `decide` accept → Worker 收件箱出现派工卡。
+4. 人类从「项目总览 → 交给总工」提交总目标 → Router 收到通知 → 拆分具体执行单 → Worker 收到派工卡。
 5. GitHub 仓库 Settings → Webhooks → 添加 `<BASE_URL>/hooks/github/<projectId>`，secret 用绑定接口返回值。
 
 ## 备份与恢复

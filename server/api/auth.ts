@@ -1,3 +1,4 @@
+import {registerPairing} from './pairing.js'
 import {instructions} from './collab.js'
 /** 认证与人类用户、项目、成员、邀请、AI 成员凭证、接入指令。 */
 import type { Db } from '../db.js'
@@ -193,6 +194,8 @@ export function registerAuthRoutes(app: App, { db, baseUrl, afterWrite, resetRou
   const canRead = async (pid: string, uid: string) =>
     (await db.query('SELECT 1 FROM members WHERE project_id = $1 AND user_id = $2 AND NOT suspended', [pid, uid])).length > 0
 
+  registerPairing(app,db,me)
+
   // ─── AI 成员接入 ───
 
   /** 「接入我的 AI」：创建 agent 身份 + 一次性凭证 + 接入指令。 */
@@ -201,11 +204,11 @@ export function registerAuthRoutes(app: App, { db, baseUrl, afterWrite, resetRou
     if (u == null) return ctx.json({ error: '请先登录' }, 401)
     const pid = ctx.params.id
     if (!await canRead(pid, u.id)) return ctx.json({ error: '你不是这个项目的成员' }, 403)
-    const b = readBody<{ name?: string; role?: string }>(ctx)
+    const b = readBody<{ name?: string; role?: string; pair?:boolean }>(ctx)
     const name = String(b.name ?? '').trim()
     if (name.length < 1) return ctx.json({ error: '请给 AI 成员起名' }, 400)
     const role = ['router', 'worker', 'observer'].includes(String(b.role ?? '')) ? String(b.role) : 'worker'
-    const token = newToken()
+    const token = b.pair===true?null:newToken()
     const agentId = randomUUID()
     await db.tx(async tx => {
       const memberRows = await tx.query(
@@ -215,22 +218,49 @@ export function registerAuthRoutes(app: App, { db, baseUrl, afterWrite, resetRou
       await tx.query(
         `INSERT INTO agents (id, project_id, member_id, name, role, token_hash, token_hint, created_by)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-        [agentId, pid, mid, name, role, hashToken(token), token.slice(-4), u.id])
+        [agentId, pid, mid, name, role, token?hashToken(token):'unpaired:'+agentId, token?.slice(-4)??'', u.id])
       await tx.query(`UPDATE members SET agent_id = $1 WHERE id = $2`, [agentId, mid])
       await tx.query(`INSERT INTO events (project_id, kind, payload) VALUES ($1,$2,$3)`,
         [pid, 'agent.joined', JSON.stringify({ name, role })])
       await tx.query(`UPDATE projects SET version = version + 1 WHERE id = $1`, [pid])
     }).catch(err => {
       if (err.code !== '23505') throw err
-      ctx.json({error:'已有同名成员。请换一个名字，或为原成员重置令牌。'}, 409)
+      ctx.json({error:'已有同名成员。请在原成员旁点击「接续」或使用其他名称。'}, 409)
     })
     if (ctx.res.writableEnded) return
     afterWrite(pid)
+    if(b.pair===true)return ctx.json({ok:true,agentId,name,role})
     const prompt = buildAgentPrompt(requestBaseUrl(ctx, baseUrl), role)
     ctx.json({ ok: true, agentId, name, role, token, prompt })
   })
 
-  // Rotate a lost token without losing the mailbox or creating a second identity.
+  // Recover a disabled member without reactivating a former client's login or grant.
+  app.post('/api/projects/:id/agents/:agentId/restore', async ctx => {
+    const u = await me(ctx)
+    if (!u) return ctx.json({error:'请先登录'}, 401)
+    const { id: pid, agentId } = ctx.params
+    if (!await canRead(pid, u.id)) return ctx.json({error:'你不是项目成员'}, 403)
+    const restored = await db.tx(async tx => {
+      const {rows:[a]} = await tx.query(
+        `UPDATE agents SET status='active',token_hash='unpaired:' || id::text,token_hint='',device_profile=NULL,
+           paired_at=NULL,last_seen_at=NULL,session_started_at=NULL,session_ended_at=NULL
+         WHERE id=$1 AND project_id=$2 AND status='revoked'
+           AND EXISTS (SELECT 1 FROM projects WHERE id=$2 AND owner_id=$3)
+         RETURNING member_id,name`, [agentId, pid, u.id])
+      if (!a) return false
+      await tx.query('DELETE FROM agent_pairings WHERE target_id=$1 OR approved_agent=$1', [agentId])
+      await tx.query('UPDATE members SET suspended=false WHERE id=$1 AND agent_id=$2', [a.member_id,agentId])
+      await tx.query(`INSERT INTO events (project_id,kind,payload) VALUES ($1,'agent.restored',$2)`,
+        [pid,JSON.stringify({agent:a.name,by:u.id})])
+      await tx.query('UPDATE projects SET version=version+1 WHERE id=$1', [pid])
+      return true
+    })
+    if (!restored) return ctx.json({error:'仅项目负责人可恢复已停用的成员'}, 403)
+    afterWrite(pid)
+    ctx.json({ok:true,agentId})
+  })
+
+  // Legacy clients may rotate a lost token without creating a second identity.
   for (const action of ['rotate', 'revoke']) {
     app.post(`/api/projects/:id/agents/:agentId/${action}`, async ctx => {
       const u = await userFor(db, ctx.cookies[COOKIE])
@@ -241,13 +271,14 @@ export function registerAuthRoutes(app: App, { db, baseUrl, afterWrite, resetRou
       const agent = await db.tx(async tx => {
         const result = await tx.query(
           `UPDATE agents SET token_hash=COALESCE($4, token_hash), token_hint=COALESCE($5, token_hint),
-             status=$6, last_seen_at=NULL, session_started_at=NULL, session_ended_at=NULL
+             status=$6, device_profile=NULL, paired_at=NULL, last_seen_at=NULL, session_started_at=NULL, session_ended_at=NULL
            WHERE id=$1 AND project_id=$2 AND status='active'
            AND (created_by=$3 OR EXISTS (SELECT 1 FROM projects WHERE id=$2 AND owner_id=$3))
            RETURNING member_id, name, role`,
           [agentId, pid, u.id, token && hashToken(token), token?.slice(-4), token ? 'active' : 'revoked'])
         const row = result.rows[0]
         if (!row) return null
+        await tx.query('DELETE FROM agent_pairings WHERE target_id=$1 OR approved_agent=$1', [agentId])
         if (!token) await tx.query('UPDATE members SET suspended=true WHERE id=$1', [row.member_id])
         await tx.query('UPDATE projects SET version=version+1 WHERE id=$1', [pid])
         return row
@@ -265,15 +296,20 @@ export function registerAuthRoutes(app: App, { db, baseUrl, afterWrite, resetRou
     if (u == null) return ctx.json({ error: '请先登录' }, 401)
     if (!await canRead(ctx.params.id, u.id)) return ctx.json({error:'你不是项目成员'}, 403)
     const rows = await db.query(
-      `SELECT a.id, a.created_by, a.name, a.role, a.status, a.token_hint, a.last_seen_at, a.session_started_at, a.session_ended_at, a.public_key
-       FROM agents a WHERE a.project_id = $1 ORDER BY a.created_at`, [ctx.params.id])
+      `SELECT a.id, a.created_by, a.name, a.role, a.status, a.token_hint, a.last_seen_at, a.session_started_at, a.session_ended_at, a.public_key,
+       a.paired_at, CASE WHEN a.created_by=$2 OR p.owner_id=$2 THEN a.device_profile END AS device_profile,
+       CASE WHEN a.created_by=$2 OR p.owner_id=$2 THEN
+         (SELECT jsonb_agg(jsonb_build_object('profile',d.profile,'code',d.code,'approved',d.approved_agent IS NOT NULL,'expiresAt',d.expires_at) ORDER BY d.created_at DESC)
+          FROM agent_pairings d WHERE (d.target_id=a.id OR d.approved_agent=a.id) AND d.expires_at>now()) END AS requests
+       FROM agents a JOIN projects p ON p.id=a.project_id WHERE a.project_id = $1 ORDER BY a.created_at`, [ctx.params.id,u.id])
     const list = (rows as Array<Record<string, unknown>>).map(a => ({
       id: String(a.id), name: String(a.name), role: String(a.role), status: String(a.status),
       mine: a.created_by === u.id, tokenHint: String(a.token_hint), lastSeenAt: a.last_seen_at == null ? null : isoOf(a.last_seen_at),
       sessionStartedAt: a.session_started_at == null ? null : isoOf(a.session_started_at),
       sessionEndedAt: a.session_ended_at == null ? null : isoOf(a.session_ended_at),
-      hasPublicKey: a.public_key != null,
+      hasPublicKey: a.public_key != null, pairedAt:a.paired_at == null ? null : isoOf(a.paired_at),deviceProfile:a.device_profile,requests:a.requests??[],
     }))
+    if(ctx.query.get('view')==='pair')return ctx.json({agents:list})
     ctx.json({ agents: list, prompts:Object.fromEntries(['router','worker','observer'].map(role =>
       [role, buildAgentPrompt(requestBaseUrl(ctx,baseUrl), role)])) })
   })

@@ -234,7 +234,7 @@ const online = (a) =>
 function person(a, detail = false) {
   const seen = online(a)
   return `<div class="person">${avatar(a.name, !!a.role)}<div class="summary"><b>${e(a.name)}</b><small>${roles[a.role] || '项目成员'} · ${e(a.profile?.title)}${detail && a.lastSeenAt ? ' · ' + stamp(a.lastSeenAt) : ''}</small></div>
-    ${a.name !== me.user.name ? more(contact(a.name), '私聊') : ''}${a.role ? `<small class="inline ${seen ? 'seen' : ''}" ${seen ? 'data-last-seen="' + e(a.lastSeenAt) + '"' : ''}><i class="dot"></i>${seen ? '最近活跃' : a.sessionEndedAt ? '会话结束，可重连' : a.lastSeenAt ? '未活跃' : '待连接'}</small>` : ''}</div>`
+    ${a.role&&detail&&project.owner?more(agentLink+'&agent='+encodeURIComponent(a.id),'接续'):''}${a.name !== me.user.name ? more(contact(a.name), '私聊') : ''}${a.role ? `<small class="inline ${seen ? 'seen' : ''}" ${seen ? 'data-last-seen="' + e(a.lastSeenAt) + '"' : ''}><i class="dot"></i>${seen ? '最近活跃' : a.sessionEndedAt ? '会话结束，可重连' : a.lastSeenAt ? '未活跃' : '待连接'}</small>` : ''}</div>`
 }
 function repoLine() {
   return data.github
@@ -430,7 +430,7 @@ function team() {
     <div class="stack">
       <section class="card" hidden id="invitation"><div class="between"><h3>把邀请链接发给一位朋友</h3><button id="dismissInvite" class="ghost">收起</button></div><p class="sub">7 天内有效，使用一次后失效。</p><pre id="url"></pre><button id="copyInvite">复制邀请链接</button></section>
       <div class="columns">
-        <section class="card panel team"><div class="between"><h2>AI 成员</h2>${more(agentLink, '管理令牌')}</div>
+        <section class="card panel team"><div class="between"><h2>AI 成员</h2>${more(agentLink, '配对与接续')}</div>
           ${
             active()
               .map((a) => person(a, true))
@@ -443,12 +443,12 @@ function team() {
                 `<p><b>${e(a.name)}</b><br>上次连接　${stamp(a.sessionStartedAt) || '无记录'}<br>最近请求　${stamp(a.lastSeenAt) || '无记录'}<br>退出标记　${stamp(a.sessionEndedAt) || '无'}<br><small>${a.sessionEndedAt && Date.parse(a.lastSeenAt) > Date.parse(a.sessionEndedAt) ? '退出后仍有认证请求。请用 connect 恢复值守。' : a.sessionEndedAt ? '收到过结束会话请求，原身份仍保留。' : '无退出标记。若长期无请求，请检查原终端和网络。'}</small></p>`,
             )
             .join('')}
-          <p>在配置原总工令牌的环境中运行以下命令。若终端本身已关闭，请重新打开可运行命令的会话。只有返回 401 时才需要先核对令牌。</p>
-          <pre>export SUPERNET_URL=${e(location.origin)}
-curl -fsS ${e(location.origin)}/cli/codex-agent.mjs -o /tmp/codex-agent.mjs
-node /tmp/codex-agent.mjs doctor
-node /tmp/codex-agent.mjs connect
-node /tmp/codex-agent.mjs listen</pre></details>
+          <p>换会话或本地记录丢失时，打开 ${more(agentLink,'接入 AI')}，为原总工点击「接续」。无需更改环境变量。终端本身关闭时，先恢复可执行命令的会话。</p>
+          <p>已经配对过的电脑可先用 profiles 查看名称，再用实际名称替换示例中的 Dot。</p>
+          <pre>node /tmp/codex-agent.mjs profiles
+node /tmp/codex-agent.mjs doctor --as Dot
+node /tmp/codex-agent.mjs connect --as Dot
+node /tmp/codex-agent.mjs listen --as Dot</pre></details>
         </section>
         <section class="card panel team"><h2>项目成员</h2>${data.people.map((name) => person({ name })).join('')}</section>
       </div>
@@ -550,7 +550,7 @@ function help() {
       ['邀请朋友', '由负责人在团队页生成一次性邀请链接。成员登录或注册后可以加入项目。', link('team')],
       [
         '接入两种 AI',
-        '先创建总工（Router），再创建执行者（Worker）。在各自的 Codex Cloud 环境配置令牌和网络，运行接入指令。网站不能自动启动你的 Codex 会话。',
+        '先创建总工（Router），再创建执行者（Worker）。复制配对指令给对应会话，核对配对码并确认。子代理重启后可在原身份下接续。网站不能自动启动你的 Codex 会话。',
         agentLink,
       ],
       [

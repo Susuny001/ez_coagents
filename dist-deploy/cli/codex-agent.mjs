@@ -4,9 +4,10 @@
  * 零依赖 Node.js 20；通过公网 HTTPS API 与平台协作。
  *
  * 用法：
- *   export SUPERNET_URL=https://<平台域名>/api/v1
- *   export SUPERNET_TOKEN=<你的接入令牌>
- *   node codex-agent.mjs <命令> [参数]
+ *   node codex-agent.mjs pair --site https://<平台域名> --as A
+ *   在「接入 AI」为原成员确认匹配的配对码，再运行
+ *   node codex-agent.mjs connect --as A
+ *   node codex-agent.mjs <命令> --as A [参数]
  *
  * 命令：
  *   trace 工单ID tool|llm --ms 实际毫秒数 [--failed] -- 可公开摘要
@@ -31,16 +32,30 @@
  */
 import { spawn } from 'node:child_process'
 import { setTimeout as delay } from 'node:timers/promises'
-const VERSION = '3.0.0'
+import { homedir, tmpdir } from 'node:os'
+import { join } from 'node:path'
+import {
+  readFileSync,
+  writeFileSync,
+  lstatSync,
+  accessSync,
+  constants,
+  mkdirSync,
+  linkSync,
+  unlinkSync,
+  readdirSync,
+} from 'node:fs'
+import { randomBytes } from 'node:crypto'
+const VERSION = '4.0.0'
 
 function env(name, fallback) {
   const v = process.env[name]
   return v != null && v.length > 0 ? v : fallback
 }
-const base = env('SUPERNET_URL', env('SUPERNET_BASE', ''))
+let base = env('SUPERNET_URL', env('SUPERNET_BASE', ''))
   .replace(/\/+$/, '')
   .replace(/\/api\/v1$/, '')
-const token = env('SUPERNET_TOKEN', env('SUPERNET_KEY', ''))
+let token = env('SUPERNET_TOKEN', env('SUPERNET_KEY', ''))
 
 // Node 20 fetch ignores HTTPS_PROXY. Use the system curl in proxied Cloud shells.
 // Feed the bearer header on stdin, never via a subprocess argument or a log.
@@ -69,7 +84,7 @@ function proxied(url, payload) {
 }
 
 async function api(path, body) {
-  if (!base || !token) throw new Error('请在当前环境设置 SUPERNET_URL 和 SUPERNET_TOKEN')
+  if (!base || !token) throw new Error('请先在网站「接入 AI」复制配对指令，或给命令加 --as 本地身份名')
   const origin = new URL(base)
   if (
     origin.protocol !== 'https:' &&
@@ -104,7 +119,9 @@ async function api(path, body) {
     text = await res.text()
   }
   if (status === 401) {
-    console.error('HTTP 401 · 令牌无效或已吊销，请核对 SUPERNET_TOKEN 或在接入页重置令牌')
+    console.error(
+      'HTTP 401 · 当前连接未获授权。请在「接入 AI」选择原成员接续，用 pair 重新申请，然后用 connect --as 本地名 恢复。',
+    )
     process.exit(2)
   }
   let json
@@ -128,10 +145,114 @@ const opt = (key) => options.get(key)
 const has = (key) => options.has(key)
 const freeText = () => words.join(' ').trim()
 
+// Cloud subagents may have a read-only home directory. Reuse the same
+// private temporary directory across processes in that case.
+function profileDirectory() {
+  const home = join(homedir(), '.config', 'ez-coagents')
+  const fallback = join(tmpdir(), 'ez-coagents-' + (process.getuid?.() ?? 'local'))
+  for (const dir of [home, fallback]) {
+    try {
+      for (const part of dir === home ? [join(homedir(), '.config'), dir] : [dir]) {
+        try {
+          mkdirSync(part, { mode: 0o700 })
+        } catch (e) {
+          if (e.code !== 'EEXIST') throw e
+        }
+      }
+      const info = lstatSync(dir)
+      if (!info.isDirectory() || (process.getuid && info.uid !== process.getuid()) || (info.mode & 0o077) !== 0)
+        throw new Error('本地接续目录权限异常，无法保存连接')
+      accessSync(dir, constants.W_OK)
+      return dir
+    } catch (err) {
+      if (!['EACCES', 'EPERM', 'EROFS', 'ENOENT'].includes(err.code)) throw err
+    }
+  }
+  throw new Error('主目录和临时目录均不可写，请换用能保存本地登录状态的终端')
+}
+const validProfile = (name) => /^[\p{L}\d_-][\p{L}\d._-]{0,47}$/u.test(name) && !name.startsWith('-')
+function loadProfile(name) {
+  if (!validProfile(name)) throw new Error('请用 --as 指定 1 至 48 位本地身份名，如 A、B 或 router-1')
+  const file = join(profileDirectory(), name + '.json')
+  let saved
+  try {
+    saved = JSON.parse(readFileSync(file, 'utf8'))
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw new Error('本地身份记录无法读取，请用新的 --as 名称重新配对原成员')
+    if (cmd !== 'pair') throw new Error('本地没有 ' + name + ' 的连接记录，请在网站选择原成员，重新运行 pair')
+    const url = opt('--site')
+    if (!url) throw new Error('首次使用请指定 --site 网站地址')
+    const origin = new URL(url)
+    if (
+      !['/', '/api/v1', '/api/v1/'].includes(origin.pathname) ||
+      origin.username ||
+      origin.password ||
+      origin.search ||
+      origin.hash ||
+      !(
+        origin.protocol === 'https:' ||
+        (origin.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(origin.hostname))
+      )
+    )
+      throw new Error('请使用协作站的 HTTPS 根地址')
+    const agent = opt('--agent')
+    if (agent && !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(agent)) throw new Error('请核对成员编号')
+    const tmp = file + '.' + randomBytes(10).toString('hex')
+    writeFileSync(
+      tmp,
+      JSON.stringify({ base: origin.origin, agent, device: 'sdp_' + randomBytes(32).toString('base64url') }),
+      { flag: 'wx', mode: 0o600 },
+    )
+    try {
+      linkSync(tmp, file)
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e
+    } finally {
+      unlinkSync(tmp)
+    }
+    saved = JSON.parse(readFileSync(file, 'utf8'))
+  }
+  if (!/^sdp_[\w-]{43}$/.test(saved.device) || !saved.base) throw new Error('本地身份记录不完整，请重新配对')
+  if (
+    (opt('--site') && new URL(opt('--site')).origin !== saved.base) ||
+    (opt('--agent') && saved.agent && opt('--agent') !== saved.agent)
+  )
+    throw new Error('这个本地名已用于另一站点或配对指令，请更换 --as 名称，原连接将保留')
+  // Explicit profiles never fall back to inherited parent-agent credentials.
+  base = saved.base
+  token = saved.device
+  return { ...saved, agent: saved.agent || opt('--agent') }
+}
+
+async function pair(saved, profile) {
+  const seconds = Number(opt('--wait') ?? 0)
+  if (!Number.isInteger(seconds) || seconds < 0 || seconds > 900) throw new Error('配对等待时间应为 0 到 900 秒')
+  const deadline = Date.now() + seconds * 1000
+  let first = true
+  while (true) {
+    const { json: r } = await api('/pair', { start: first && cmd === 'pair', agentId: saved.agent, profile })
+    if (r.status === 'connected') return true
+    if (first)
+      out({
+        ...r,
+        next: `请在 ${base} 的「接入 AI」页面为原成员确认此配对码，然后运行 node /tmp/codex-agent.mjs connect --as ${profile}。配对码只用于对照，不能登录。`,
+      })
+    if (Date.now() >= deadline) return false
+    first = false
+    await delay(Math.min(3000, deadline - Date.now()))
+  }
+}
+
 async function main() {
   let text = false
   for (let i = 0; i < rest.length; i++) {
     const arg = rest[i]
+    if (!text && ['--as', '--site', '--agent'].includes(arg)) {
+      if (!rest[i + 1] || rest[i + 1].startsWith('--') || has(arg))
+        throw new Error(arg + ' 需要一个值，并且只能指定一次')
+      options.set(arg, rest[++i])
+      continue
+    }
     if (arg === '--') {
       text = true
       continue
@@ -180,6 +301,27 @@ async function main() {
     } else if (arg.startsWith('--') && !text) throw new Error(`未知参数 ${arg}`)
     else (text ? words : positional).push(arg)
   }
+  if (cmd === 'profiles') {
+    let files = []
+    try {
+      files = readdirSync(profileDirectory())
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err
+    }
+    return out({
+      profiles: files
+        .filter((f) => f.endsWith('.json'))
+        .map((f) => f.slice(0, -5))
+        .filter(validProfile),
+    })
+  }
+  const profile = opt('--as')
+  if ((cmd === 'pair' || has('--agent') || has('--site')) && !profile)
+    throw new Error('请指定 --as 本地身份名，如 A 或 B')
+  if (profile) {
+    const saved = loadProfile(profile)
+    if ((cmd === 'pair' || cmd === 'connect') && !(await pair(saved, profile))) return
+  }
   const fields = [
     'method',
     'test',
@@ -206,6 +348,8 @@ async function main() {
     case '-h':
     case undefined:
       console.log(`codex-agent v${VERSION} · 所有命令前加 node /tmp/codex-agent.mjs
+配对   pair --site 网站根地址 --as A [--agent 成员ID] [--wait 120]，在接入 AI 确认配对码
+接续   connect --as A，后续每条命令在正文分隔符前加 --as A。profiles 列出本地身份
 连接   doctor | connect | status | watch [--wait 120] | inbox | inbox-read 通知ID
 总目标 goal-create --title 标题 --scope 验收标准 --request-id 唯一键 [--judge] 或 decide 触发ID --kind goal --title 标题 --scope 范围
 里程碑 goal-create --kind milestone --parent 总目标ID --title 阶段名 --scope 条件 --request-id 唯一键 [烧饼专用 --question 4 --target 500]
@@ -364,11 +508,10 @@ async function main() {
       break
     }
     case 'doctor': {
-      if (!base) throw new Error('当前终端缺少 SUPERNET_URL，请使用协作站的 HTTPS 地址')
-      if (!token) throw new Error('当前终端缺少 SUPERNET_TOKEN，请在原总工环境运行，勿把令牌粘贴到聊天')
       out((await api('/agent/doctor')).json)
       break
     }
+    case 'pair':
     case 'connect': {
       await api('/agent/heartbeat', { session: 'started' })
       const [
@@ -380,7 +523,14 @@ async function main() {
           json: { messages: inbox },
         },
       ] = await Promise.all([api('/agent/overview'), api('/agent/state'), api('/agent/inbox')])
-      out({ ...overview, state, inbox })
+      out({
+        ...overview,
+        ...(profile
+          ? { profile, usage: '当前终端后续每条命令都要在 -- 正文前加 --as ' + profile + '，无需设置环境变量。' }
+          : {}),
+        state,
+        inbox,
+      })
       break
     }
     case 'status':

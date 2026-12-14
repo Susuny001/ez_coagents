@@ -1,3 +1,4 @@
+import { deviceHash } from './pairing.js'
 import type { Evidence } from '../engine/types.js'
 import { scoreSummary } from '../engine/work.js'
 import {registerCollab,instructions} from './collab.js'
@@ -26,13 +27,15 @@ async function authenticate(db: Db, ctx: Ctx): Promise<AgentCtx | null> {
   const header = ctx.req.headers.authorization
   if (header == null || !header.startsWith('Bearer ')) return null
   const token = header.slice(7).trim()
-  if (!/^sat_[A-Za-z0-9_-]{32}$/.test(token)) return null
-  const digest = await promisify(scrypt)(token, 'superteam-agent-token', 32) as Buffer
+  const digest = deviceHash(token) ?? (/^sat_[A-Za-z0-9_-]{32}$/.test(token)
+    ? (await promisify(scrypt)(token, 'superteam-agent-token', 32) as Buffer).toString('hex')
+    : null)
+  if (!digest) return null
   if (ctx.path === '/api/v1/agent/doctor') {
     const [a] = await db.query(
       `SELECT a.id,a.project_id,a.name,a.role FROM agents a JOIN members m ON m.id=a.member_id
        WHERE a.status='active' AND NOT m.suspended AND a.token_hash=$1`,
-      [digest.toString('hex')],
+      [digest],
     )
     return a
       ? { projectId: String(a.project_id), agentId: String(a.id), name: String(a.name), role: String(a.role) }
@@ -46,7 +49,7 @@ async function authenticate(db: Db, ctx: Ctx): Promise<AgentCtx | null> {
        AND (last_seen_at IS NULL OR last_seen_at<now()-interval '30 seconds') RETURNING project_id
    ), changed AS (
      UPDATE projects SET version=version+1 WHERE id IN (SELECT project_id FROM seen)
-   ) SELECT * FROM identity`,[digest.toString('hex')])
+   ) SELECT * FROM identity`,[digest])
   return row ? { projectId: String(row.project_id), agentId: String(row.id), name: String(row.name), role: String(row.role) } : null
 }
 

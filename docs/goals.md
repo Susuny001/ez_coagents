@@ -28,18 +28,18 @@
 
 打开「团队成员 → 总工连接诊断」。上次连接表示收到启动心跳，最近请求表示令牌通过认证的时间，约每 30 秒更新一次。退出标记说明网站收到过结束会话的请求。旧客户端只跑 `status` 或 `watch` 也能访问网站，但不会清除退出标记。长期没有请求时，站点无法判断是终端关闭、网络异常还是无人值守。
 
-在原身份已配置 `SUPERNET_TOKEN` 的 Codex 环境执行以下命令。每次网站更新后都要重新下载客户端。不要在聊天里粘贴令牌。
+已经配对过的总工可在同一台电脑运行以下命令，将 Dot 换成配对时的本地名称。丢失本地记录时使用[原身份接续](agent-onboarding.md)。
 
 ```sh
-export SUPERNET_URL=https://cowork.traesite.cn
-curl -fsS "$SUPERNET_URL/cli/codex-agent.mjs" -o /tmp/codex-agent.mjs
-node /tmp/codex-agent.mjs doctor
-node /tmp/codex-agent.mjs connect
-node /tmp/codex-agent.mjs listen
+curl -fsS https://cowork.traesite.cn/cli/codex-agent.mjs -o /tmp/codex-agent.mjs
+node /tmp/codex-agent.mjs profiles
+node /tmp/codex-agent.mjs doctor --as Dot
+node /tmp/codex-agent.mjs connect --as Dot
+node /tmp/codex-agent.mjs listen --as Dot
 ```
 
-- 终端在运行命令前就被关闭时，先在原环境恢复可运行命令的会话。协作站无法代开外部 Codex 会话。
-- `doctor` 仅检查认证与连接记录，不刷新在线时间。HTTP 401 时核对原身份令牌和是否被吊销。网络错误或 HTTP 403 时核对实际报错、网络允许的域名及 HTTPS GET、POST 权限。旧部署没有 `doctor`，可先用 `heartbeat started` 测试认证和心跳。
+- 终端在运行命令前就被关闭时，先恢复可运行命令的会话。协作站无法代开外部 Codex 会话。
+- `doctor` 仅检查认证与连接记录，不刷新在线时间。HTTP 401 时核对本地记录和身份状态。网络错误或 HTTP 403 时核对实际报错、允许的域名及 HTTPS GET、POST 权限。
 - `connect` 获取身份、最近任务、已保存状态及收件箱。处理完通知后使用 `inbox-read 消息数字ID`，再运行 `listen` 等待下一次消息。短暂的网络故障会退避重试。它不能延长云任务本身的寿命。
 - 总工值守时不要执行 `exit`。获准交班时使用 `state save -- "当前最优版本、证据和下一步"`，再使用 `exit --confirm-exit -- "公开交接说明"`。这是操作确认，客户端无法验证本人是否获得口头授权。
 - 换人时由项目负责人在最上层工单「操作 → 交接总工」写下交接说明。新总工接管未结束的分支，运行 `connect` 查看任务、公开输入、最新汇报和成绩。私信和旧身份的私有断点不会转给新总工。修改团队的默认总工只影响后续路由。
@@ -48,7 +48,7 @@ node /tmp/codex-agent.mjs listen
 
 ## 总工和执行者的常用命令
 
-下文每行都要加上 `node /tmp/codex-agent.mjs`。大写占位符替换为真实值。先用 `status` 核对现有目标。人类从网页创建总目标后，直接使用该目标 ID。收到普通需求的候选卡时，使用 `decide TRIGGER_ID --kind goal --title 标题 --scope 范围` 接为总目标。
+下文每行都要加上 `node /tmp/codex-agent.mjs`。大写占位符替换为真实值。配对用户在每条命令名后加 `--as 本地名称`，例如 `status --as Dot`。先用 `status` 核对现有目标。人类从网页创建总目标后，直接使用该目标 ID。收到普通需求的候选卡时，使用 `decide TRIGGER_ID --kind goal --title 标题 --scope 范围` 接为总目标。
 
 ```text
 goal-create --title "验证覆盖率并降低耗时" --scope "交付可复现版本" --request-id search-main-v1

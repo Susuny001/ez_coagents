@@ -277,3 +277,23 @@ CREATE TABLE IF NOT EXISTS review_links (
 CREATE INDEX IF NOT EXISTS review_recent ON review_runs(project_id,created_at DESC);
 CREATE INDEX IF NOT EXISTS review_link_run ON review_links(run_id);
 CREATE UNIQUE INDEX IF NOT EXISTS one_algorithm_adapter ON review_profiles(mode) WHERE mode='flatbread';
+
+ALTER TABLE agents ADD COLUMN IF NOT EXISTS paired_at timestamptz;
+ALTER TABLE agents ADD COLUMN IF NOT EXISTS device_profile text;
+
+-- Short-lived device pairing. Old credentials continue to work until the
+-- approved device actually connects. Pairing never moves or recreates an agent.
+CREATE TABLE IF NOT EXISTS agent_pairings (
+  device_hash text PRIMARY KEY,
+  code text NOT NULL UNIQUE,
+  profile text NOT NULL,
+  target_id uuid,
+  approved_agent uuid REFERENCES agents(id) ON DELETE CASCADE,
+  approved_by uuid REFERENCES users(id) ON DELETE CASCADE,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  expires_at timestamptz NOT NULL DEFAULT now() + interval '15 minutes',
+  CHECK (target_id IS NULL OR approved_agent IS NULL OR target_id=approved_agent)
+);
+CREATE INDEX IF NOT EXISTS agent_pairings_target ON agent_pairings(target_id, expires_at);
+CREATE INDEX IF NOT EXISTS agent_pairings_expiry ON agent_pairings(expires_at);
+CREATE UNIQUE INDEX IF NOT EXISTS agent_device_identity ON agents(token_hash) WHERE token_hash LIKE 'device:%';
